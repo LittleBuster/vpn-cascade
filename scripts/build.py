@@ -16,6 +16,7 @@ def source_files(root=None):
     paths = [root / name for name in ("vpn.sh", "README.md", ".gitignore")]
     for pattern in ("src/**/*.py", "remote/*.py", "server/*.py", "server/*.sh",
                     "scripts/**/*.py", "scripts/**/*.sh", "tests/*.py", "docs/*.md",
+                    "docs/assets/**/*.png",
                     ".github/workflows/*.yml"):
         paths.extend(root.glob(pattern))
     for path in sorted(set(paths)):

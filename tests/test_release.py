@@ -20,7 +20,9 @@ class ReleaseTests(unittest.TestCase):
             root = Path(temporary)
             files = {
                 "vpn.sh": "#!/bin/bash\n",
-                "README.md": "# VPN Cascade\n",
+                "README.md": ("# VPN Cascade\n"
+                              "![Console menu](docs/assets/console-menu.png)\n"
+                              "![VPN topology](docs/assets/cascade-topology.png)\n"),
                 ".gitignore": "vpn.cfg\n",
                 "src/vpn_cascade/cli.py": "# source\n",
                 "remote/remote_worker.py": "# source\n",
@@ -36,6 +38,14 @@ class ReleaseTests(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
+            images = {
+                "docs/assets/console-menu.png": b"\x89PNG\r\n\x1a\nconsole menu fixture",
+                "docs/assets/cascade-topology.png": b"\x89PNG\r\n\x1a\ntopology fixture",
+            }
+            for name, content in images.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
             output = root / "dist/vpn-cascade.zip"
             with mock.patch.object(builder, "ROOT", root), mock.patch.object(builder, "OUTPUT", output), \
                     mock.patch("sys.stdout", new=io.StringIO()):
@@ -47,6 +57,8 @@ class ReleaseTests(unittest.TestCase):
                 names = set(archive.namelist())
                 self.assertIn("vpn-cascade/vpn.sh", names)
                 self.assertIn("vpn-cascade/scripts/lib/runtime.sh", names)
+                for name, content in images.items():
+                    self.assertEqual(archive.read("vpn-cascade/" + name), content)
                 payload = b"".join(archive.read(name) for name in names)
                 for name, content in files.items():
                     if "MUST_STAY_LOCAL" in content:
