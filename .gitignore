@@ -1,0 +1,18 @@
+# Local server credentials and generated client access links.
+vpn.cfg
+vpn.known_hosts
+.vpn-super.lock
+vpn-clients/
+vpn-diagnostics/
+.env
+*.pem
+*.key
+
+# Build products and interpreter caches.
+dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store
+*.log
