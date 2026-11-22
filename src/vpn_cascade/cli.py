@@ -10,14 +10,17 @@ from .diagnostics import diagnose_traffic
 from .errors import SetupError
 from .resources import read_resources
 from .ui import Console, UI
-from .workflows import create_user, install_all
+from .workflows import create_user, install_all, manage_geoip
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="VPN: автоматическая установка двух VLESS/REALITY VPS по SSH root.")
     parser.add_argument("--launcher", required=True)
     parser.add_argument("--config", help="Путь vpn.cfg; по умолчанию рядом с vpn.sh")
-    parser.add_argument("--diagnose", action="store_true", help="Проверить трафик без установки и выйти")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--diagnose", action="store_true", help="Проверить трафик без установки и выйти")
+    actions.add_argument("--setup-geoip", action="store_true", help="Включить ежедневное автообновление GeoIP на российском VPS")
+    actions.add_argument("--update-geoip", action="store_true", help="Проверить обновление GeoIP на российском VPS сейчас")
     parser.add_argument("--plain", action="store_true", help="Простой текстовый вывод без анимации и управления стрелками")
     args = parser.parse_args(argv)
     if args.plain:
@@ -29,20 +32,23 @@ def main(argv=None):
     if not shutil.which("ssh"):
         raise SetupError("Не найден OpenSSH client.")
     resources = read_resources()
-    if args.diagnose:
+    if args.diagnose or args.setup_geoip or args.update_geoip:
         UI.banner()
         config = load_config(config_path)
         if config is None:
             raise SetupError("Не найден vpn.cfg с сохранёнными параметрами серверов.")
         with controller_lock(config_path.parent / ".vpn-super.lock"):
-            report = diagnose_traffic(config, config_path, resources)
-        return 1 if report["counts"]["fail"] or report.get("complete") is False else 0
+            if args.diagnose:
+                report = diagnose_traffic(config, config_path, resources)
+                return 1 if report["counts"]["fail"] or report.get("complete") is False else 0
+            manage_geoip(config, config_path, resources, update=args.update_geoip)
+        return 0
     while True:
         choice = UI.menu()
         if choice == "0":
             UI.info("До встречи.")
             return 0
-        if choice not in ("1", "2", "3"):
+        if choice not in ("1", "2", "3", "4"):
             UI.warning("Выберите действие из меню.")
             continue
         try:
@@ -55,6 +61,8 @@ def main(argv=None):
                         raise SetupError("Сначала выберите «Установить / настроить»: параметры серверов ещё не сохранены.")
                     if choice == "3":
                         diagnose_traffic(config, config_path, resources)
+                    elif choice == "4":
+                        manage_geoip(config, config_path, resources)
                     else:
                         name = user_name(UI.prompt("Имя нового пользователя").strip())
                         create_user(config, config_path, resources, name)

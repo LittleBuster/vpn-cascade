@@ -9,13 +9,15 @@ from vpn_cascade import resources
 
 
 class ResourceAssemblyTests(unittest.TestCase):
-    def test_payload_has_only_the_original_flat_remote_files(self):
+    def test_payload_contains_only_the_required_flat_remote_files(self):
         payload = resources.read_resources()
         self.assertEqual(set(payload), {
-            "install_arm.sh", "install_ru.sh", "remote_worker.py", "traffic_tests.py"})
+            "install_arm.sh", "install_ru.sh", "remote_worker.py", "traffic_tests.py",
+            "geoip_manager.py", "geoip_update.py"})
         self.assertTrue(all(isinstance(value, bytes) and value for value in payload.values()))
-        self.assertEqual(payload["remote_worker.py"],
-                         (resources.PROJECT_ROOT / "remote/remote_worker.py").read_bytes())
+        for name, directory in (("remote_worker.py", "remote"), ("geoip_manager.py", "remote"),
+                                ("geoip_update.py", "server")):
+            self.assertEqual(payload[name], (resources.PROJECT_ROOT / directory / name).read_bytes())
 
     def test_generated_installers_embed_the_readable_runtime_for_the_correct_role(self):
         source = (resources.PROJECT_ROOT / "server/cascade.py").read_text()

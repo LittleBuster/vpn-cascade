@@ -31,5 +31,8 @@ jobs:
           done
       - name: Run local checks
         run: bash vpn.sh --test
+      - name: Validate GeoIP with real Xray
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python3 scripts/check_geoip_docker.py
       - name: Build source release
         run: bash vpn.sh --build

@@ -63,6 +63,7 @@ class Console:
         ("1", "Установить / настроить VPN", "Оба сервера автоматически по SSH"),
         ("2", "Создать пользователя", "Отдельная VLESS-ссылка для устройства"),
         ("3", "Проверить трафик", "Проверки соединения и подробный отчёт"),
+        ("4", "Автообновление GeoIP", "Ежедневная проверка базы и откат при ошибке"),
         ("0", "Выйти", "Завершить работу"),
     )
 
@@ -262,7 +263,7 @@ class Console:
         width = max(1, min(76, self._columns() - 2))
         # At normal sizes each choice is a solid two-line rectangle. Very small
         # terminals keep the same keyboard controls in a compact single row.
-        compact = self._rows() < 18 or width < 42
+        compact = self._rows() < (6 + 3 * len(self.OPTIONS)) or width < 42
         lines = [self._paint(truncate("  VPN  /  VLESS + REALITY", width), "bold"),
                  self._paint(truncate("  Россия → Россия / зарубежный сервер", width), "muted"), ""]
         for index, (_, title, subtitle) in enumerate(self.OPTIONS):
@@ -319,7 +320,7 @@ class Console:
                 return "0"
             if choice in {key for key, _, _ in self.OPTIONS}:
                 return choice
-            self.warning("Введите 1, 2, 3 или 0.")
+            self.warning("Введите 1, 2, 3, 4 или 0.")
 
     def menu(self):
         if not self.interactive:

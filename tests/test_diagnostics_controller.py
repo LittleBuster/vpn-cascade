@@ -378,6 +378,7 @@ class DiagnoseCommandLineTests(unittest.TestCase):
                  mock.patch.object(cli, "install_all", side_effect=AssertionError("No installation")), \
                  mock.patch.object(cli, "create_user", side_effect=AssertionError("No add-user")), \
                  mock.patch.object(cli, "prompt_config", side_effect=AssertionError("No credential prompts")), \
+                 mock.patch.object(cli, "manage_geoip", side_effect=AssertionError("No GeoIP mutation")), \
                  mock.patch("builtins.input", side_effect=AssertionError("No menu input")):
                 code = cli.main(["--launcher", str(root / "vpn.sh"), "--diagnose"])
             self.assertEqual(code, 0)
@@ -391,6 +392,70 @@ class DiagnoseCommandLineTests(unittest.TestCase):
             with mock.patch.object(cli, "read_resources", return_value={}), \
                  mock.patch.object(cli, "diagnose_traffic", return_value={"counts": {"fail": 2}}):
                 self.assertEqual(cli.main(["--launcher", str(root / "vpn.sh"), "--diagnose"]), 1)
+
+
+class GeoIPCommandLineTests(unittest.TestCase):
+    def test_explicit_geoip_flags_use_saved_config_without_menu_or_credentials(self):
+        for flag, update in (("--setup-geoip", False), ("--update-geoip", True)):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                cfg = root / "vpn.cfg"
+                config.save_config(cfg, config_fixture())
+                with mock.patch.object(cli, "read_resources", return_value={}), \
+                     mock.patch.object(cli, "manage_geoip", return_value={"enabled": True}) as manage, \
+                     mock.patch.object(cli, "diagnose_traffic", side_effect=AssertionError("No diagnostics")), \
+                     mock.patch.object(cli, "install_all", side_effect=AssertionError("No VPN install")), \
+                     mock.patch.object(cli, "create_user", side_effect=AssertionError("No add-user")), \
+                     mock.patch.object(cli, "prompt_config", side_effect=AssertionError("No credentials")), \
+                     mock.patch.object(cli.UI, "menu", side_effect=AssertionError("No menu")), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["--launcher", str(root / "vpn.sh"), flag]), 0)
+                manage.assert_called_once()
+                self.assertEqual(manage.call_args.kwargs, {"update": update})
+                self.assertEqual(manage.call_args.args[1].resolve(), cfg.resolve())
+
+    def test_geoip_flags_are_mutually_exclusive_with_diagnosis(self):
+        for flags in (("--diagnose", "--setup-geoip"), ("--setup-geoip", "--update-geoip"),
+                      ("--diagnose", "--update-geoip")):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit) as raised:
+                cli.main(["--launcher", "/tmp/vpn.sh", *flags])
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_geoip_setup_download_warning_returns_zero_but_update_failure_nonzero(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config.save_config(root / "vpn.cfg", config_fixture())
+            with mock.patch.object(cli, "read_resources", return_value={}), \
+                 mock.patch.object(cli, "manage_geoip", return_value={"enabled": True,
+                                                                         "initial_update_status": "warn"}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.run(["--launcher", str(root / "vpn.sh"), "--setup-geoip"]), 0)
+            with mock.patch.object(cli, "read_resources", return_value={}), \
+                 mock.patch.object(cli, "manage_geoip", side_effect=SetupError("GeoIP update failed")), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.run(["--launcher", str(root / "vpn.sh"), "--update-geoip"]), 1)
+
+    def test_geoip_menu_entry_reuses_config_without_user_name_prompt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config.save_config(root / "vpn.cfg", config_fixture())
+            with mock.patch.object(cli, "read_resources", return_value={}), \
+                 mock.patch.object(cli, "manage_geoip", return_value={"enabled": True}) as manage, \
+                 mock.patch.object(cli.UI, "menu", side_effect=["4", "0"]), \
+                 mock.patch.object(cli.UI, "prompt", side_effect=AssertionError("No user prompts")), \
+                 mock.patch.object(cli, "prompt_config", side_effect=AssertionError("No credentials")), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["--launcher", str(root / "vpn.sh")]), 0)
+            manage.assert_called_once()
+
+    def test_geoip_without_saved_config_fails_without_prompt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(cli, "read_resources", return_value={}), \
+                 mock.patch.object(cli, "manage_geoip", side_effect=AssertionError("No remote action")), \
+                 mock.patch.object(cli, "prompt_config", side_effect=AssertionError("No credentials")), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.run(["--launcher", str(Path(temp) / "vpn.sh"), "--setup-geoip"]), 1)
 
 
 if __name__ == "__main__":

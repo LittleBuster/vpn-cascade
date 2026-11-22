@@ -290,7 +290,7 @@ def now():
 
 def compose_text(state):
     # Fixed names and JSON-quoted values avoid YAML/shell interpolation of inputs.
-    return """services:
+    result = """services:
   xray:
     image: {image}
     pull_policy: never
@@ -312,6 +312,13 @@ def compose_text(state):
         max-size: "5m"
         max-file: "3"
 """.format(image=json.dumps(state["image"]))
+    if state.get("geoip_updates") and state.get("role") == "ru":
+        # Bind the directory: an atomic file replacement must become visible
+        # after restart without keeping the old inode through a file bind.
+        result = result.replace("    volumes:\n", "    environment:\n      XRAY_LOCATION_ASSET: /usr/local/share/xray\n    volumes:\n", 1)
+        result = result.replace("      - ./runtime:/usr/local/etc/xray:ro\n",
+                                "      - ./runtime:/usr/local/etc/xray:ro\n      - ./assets:/usr/local/share/xray:ro\n", 1)
+    return result
 
 
 def run_command(arguments, timeout=120):
@@ -350,9 +357,13 @@ class Deployment:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SetupError("Другой экземпляр установщика уже работает.") from None
-            for name in ("runtime", "clients", "backups", "pending", "state.json", "compose.yaml"):
+            for name in ("runtime", "clients", "backups", "pending", "state.json", "compose.yaml",
+                         "assets", "maintenance", "geoip-update.json", "geoip-pending"):
                 if (self.root / name).is_symlink():
                     raise SetupError("Обнаружена символическая ссылка: " + name)
+            if (self.root / "geoip-pending").exists():
+                raise SetupError("Незавершённое обновление GeoIP. Сначала запустите vpn.sh --update-geoip "
+                                 "или systemctl start vpn-cascade-geoip-update.service для восстановления базы.")
             self.recover()
             yield self
         finally:
@@ -375,12 +386,20 @@ class Deployment:
         return state
 
     def validate(self, state, directory):
-        run_command([
+        arguments = [
             "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
             "--user=0:0", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
             "--mount", "type=bind,src={},dst=/usr/local/etc/xray,readonly".format(directory),
-            state["image"], "run", "-test", "-config", "/usr/local/etc/xray/config.json",
-        ])
+        ]
+        if state.get("geoip_updates"):
+            assets = self.root / "assets"
+            geoip = assets / "geoip.dat"
+            if assets.is_symlink() or not assets.is_dir() or geoip.is_symlink() or not geoip.is_file() or not geoip.stat().st_size:
+                raise SetupError("Не найдена обычная непустая assets/geoip.dat для проверки текущей конфигурации.")
+            arguments += ["--mount", "type=bind,src={},dst=/usr/local/share/xray,readonly".format(assets),
+                          "--env", "XRAY_LOCATION_ASSET=/usr/local/share/xray"]
+        arguments += [state["image"], "run", "-test", "-config", "/usr/local/etc/xray/config.json"]
+        run_command(arguments)
 
     def activate(self):
         self.compose("config", "--quiet")

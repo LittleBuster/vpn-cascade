@@ -117,6 +117,14 @@ class TerminalMenuTests(unittest.TestCase):
         self.assertIn("SELECTION='3'", output)
         self.assertEqual(terminal_mode(after), terminal_mode(before))
 
+    def test_three_arrows_select_geoip_and_up_from_first_still_exits(self):
+        for keys, selection in ((b"\x1b[B\x1b[B\x1b[B\r", "4"), (b"\x1b[A\r", "0")):
+            with self.subTest(selection=selection):
+                code, output, before, after = run_terminal(keys)
+                self.assertEqual(code, 0, output)
+                self.assertIn("SELECTION=" + repr(selection), output)
+                self.assertEqual(terminal_mode(after), terminal_mode(before))
+
     def test_ctrl_c_restores_echo_and_cursor(self):
         code, output, before, after = run_terminal(interrupt=True)
         self.assertEqual(code, 0, output)
@@ -210,6 +218,12 @@ class PlainConsoleTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-u", "-c", program], input=data,
                               capture_output=True, text=True, cwd=ROOT,
                               env=environment() if env is None else env, timeout=5)
+
+    def test_plain_menu_accepts_geoip_without_old_invalid_choice_warning(self):
+        result = self.run_plain(data="4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SELECTION='4'", result.stdout)
+        self.assertIn("Автообновление GeoIP", result.stdout)
 
     def test_redirected_menu_uses_readable_plain_fallback(self):
         result = self.run_plain()

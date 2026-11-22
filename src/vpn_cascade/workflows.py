@@ -29,30 +29,37 @@ def install_all(config, config_path, resources):
         directories = {}
         try:
             for number, (role, title) in enumerate((("ru", "Российский"), ("arm", "Зарубежный")), 1):
-                with operation_step(number, 9, title + " сервер: SSH root"):
+                with operation_step(number, 10, title + " сервер: SSH root"):
                     preflight(session, role)
             for number, (role, title) in enumerate((("ru", "Российский"), ("arm", "Зарубежный")), 3):
-                with operation_step(number, 9, title + " сервер: зависимости и Docker"):
+                with operation_step(number, 10, title + " сервер: зависимости и Docker"):
                     directories[role] = upload_payload(session, role, resources)
                     session.run(role, "bash " + directories[role] + "/bootstrap.sh", stream=True, timeout=2400)
-            with operation_step(5, 9, "Исходящий IPv4 российского сервера"):
+            with operation_step(5, 10, "Исходящий IPv4 российского сервера"):
                 probe = invoke_worker(session, directories["ru"], "ru", "probe")
                 ru_ip = public_ipv4(probe["exit_ip"])
             UI.info("Российский исходящий IPv4: " + ru_ip)
-            with operation_step(6, 9, "Настройка зарубежного сервера"):
+            with operation_step(6, 10, "Настройка зарубежного сервера"):
                 arm = invoke_worker(session, directories["arm"], "arm", "install",
                                     host=config["servers"]["arm"]["host"], ru_egress_ip=ru_ip,
                                     manage_firewall=True)
-            with operation_step(7, 9, "Российский сервер и проверка полной цепочки"):
+            with operation_step(7, 10, "Российский сервер и проверка полной цепочки"):
                 arguments = {"host": config["servers"]["ru"]["host"], "armenia_link": arm["link"],
                              "user_name": "user1", "manage_firewall": True}
                 if arm.get("exit_ip"):
                     arguments["expected_exit_ip"] = public_ipv4(arm["exit_ip"])
                 ru = invoke_worker(session, directories["ru"], "ru", "install", **arguments)
-            with operation_step(8, 9, "Сохранение клиентских профилей"):
+            with operation_step(8, 10, "Сохранение клиентских профилей"):
                 save_profiles(config_path, ru)
             UI.success("Оба узла настроены; проверка выхода через зарубежный сервер пройдена.")
-            UI.progress(8, 9, "Этапы выполнения")
+            try:
+                with operation_step(9, 10, "Включение ежедневного автообновления GeoIP"):
+                    geoip = invoke_worker(session, directories["ru"], "ru", "setup-geoip")
+                    _show_geoip_result(geoip)
+            except (SetupError, OSError, KeyError, ValueError):
+                UI.warning("VPN уже настроен; включить расписание автообновления GeoIP не удалось.")
+                raise
+            UI.progress(9, 10, "Этапы выполнения")
             try:
                 with UI.step("Доступность российского VPN-порта с этого компьютера"):
                     with socket.create_connection((config["servers"]["ru"]["host"], ru["endpoint"]["port"]), timeout=10):
@@ -61,7 +68,7 @@ def install_all(config, config_path, resources):
                 UI.warning("Российский VPN-порт с этого компьютера не ответил. Внутренняя проверка цепочки прошла; "
                       "проверьте входящий TCP/" + str(ru["endpoint"]["port"]) +
                       " в security group провайдера или ограничения вашей сети.")
-            UI.progress(9, 9, "Этапы выполнения")
+            UI.progress(10, 10, "Этапы выполнения")
         finally:
             cleanup_remote(session, directories)
 
@@ -81,5 +88,51 @@ def create_user(config, config_path, resources, name):
                 result = invoke_worker(session, directories["ru"], "ru", "add-user", user_name=user_name(name))
             with operation_step(4, 4, "Сохранение профиля и VLESS-ссылки"):
                 save_profiles(config_path, result)
+        finally:
+            cleanup_remote(session, directories)
+
+
+
+def _show_geoip_result(result, update=False):
+    """Report schedule and initial-download state as separate facts."""
+    if update:
+        if result.get("status") != "ok":
+            raise SetupError("Сервер не подтвердил успешную проверку обновления GeoIP.")
+        UI.success("Проверка обновления GeoIP завершена.")
+        if result.get("detail"):
+            UI.detail(str(result["detail"]))
+        return
+    if result.get("enabled") is not True:
+        raise SetupError("Сервер не подтвердил включение таймера автообновления GeoIP.")
+    UI.success("Автообновление GeoIP включено: " + str(result.get("schedule", "ежедневно")))
+    if result.get("initial_update_status") == "warn":
+        UI.warning("Первая проверка обновления GeoIP не прошла; сохранена прежняя база.")
+        if result.get("initial_update_detail"):
+            UI.detail(str(result["initial_update_detail"]))
+    elif result.get("initial_update_status") == "ok":
+        UI.info("Первая проверка обновления GeoIP завершена.")
+        if result.get("initial_update_detail"):
+            UI.detail(str(result["initial_update_detail"]))
+    else:
+        UI.warning("Таймер включён; свежесть базы первой проверкой не подтверждена.")
+
+
+def manage_geoip(config, config_path, resources, update=False):
+    """Manage the RU updater without ARM, bootstrap, apt or credential prompts."""
+    title = "Обновление GeoIP сейчас" if update else "Ежедневное автообновление GeoIP"
+    action = "update-geoip" if update else "setup-geoip"
+    UI.section(title)
+    with tempfile.TemporaryDirectory(prefix="vpn-geoip-") as temporary:
+        session = SSHSession(config, config_path, Path(temporary))
+        directories = {}
+        try:
+            with operation_step(1, 3, "Российский сервер: SSH root"):
+                preflight(session, "ru")
+            with operation_step(2, 3, "Подготовка управления GeoIP"):
+                directories["ru"] = upload_payload(session, "ru", resources)
+            with operation_step(3, 3, title):
+                result = invoke_worker(session, directories["ru"], "ru", action)
+                _show_geoip_result(result, update=update)
+            return result
         finally:
             cleanup_remote(session, directories)

@@ -28,6 +28,8 @@ def resources():
 class FakeSession:
     instances = []
     fail_arm = False
+    fail_geoip = False
+    warn_geoip = False
 
     def __init__(self, config, config_path, workdir):
         self.requests = []
@@ -50,6 +52,15 @@ class FakeSession:
         self.requests.append((role, request))
         if request["action"] == "probe":
             result = {"exit_ip": "8.8.4.4"}
+        elif request["action"] in ("setup-geoip", "update-geoip"):
+            if self.fail_geoip:
+                raise SetupError("simulated GeoIP failure")
+            if request["action"] == "setup-geoip":
+                result = {"ok": True, "enabled": True, "schedule": "03:30–04:00 UTC daily",
+                          "initial_update_status": "warn" if self.warn_geoip else "ok",
+                          "initial_update_detail": "previous base retained" if self.warn_geoip else "base checked"}
+            else:
+                result = {"ok": True, "status": "ok", "detail": "base checked"}
         elif role == "arm":
             if self.fail_arm:
                 raise SetupError("simulated ARM failure")
@@ -71,6 +82,8 @@ class WorkflowTests(unittest.TestCase):
             "arm": {"host": "1.1.1.1", "password": "local only secret ARM"}}}
         FakeSession.instances = []
         FakeSession.fail_arm = False
+        FakeSession.fail_geoip = False
+        FakeSession.warn_geoip = False
 
     def test_full_install_passes_observed_egress_and_link_without_passwords(self):
         with mock.patch.object(workflows, "SSHSession", FakeSession), \
@@ -79,7 +92,7 @@ class WorkflowTests(unittest.TestCase):
             workflows.install_all(self.cfg, self.path, resources())
         session = FakeSession.instances[0]
         self.assertEqual([(r, q["action"]) for r, q in session.requests],
-                         [("ru", "probe"), ("arm", "install"), ("ru", "install")])
+                         [("ru", "probe"), ("arm", "install"), ("ru", "install"), ("ru", "setup-geoip")])
         self.assertEqual(session.requests[1][1]["ru_egress_ip"], "8.8.4.4")
         self.assertEqual(session.requests[2][1]["armenia_link"], ARM_LINK)
         self.assertEqual(session.requests[2][1]["expected_exit_ip"], "1.0.0.1")
@@ -118,6 +131,64 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(all(role == "ru" for role, _ in session.commands))
         self.assertEqual(session.requests[0][1]["user_name"], "user.new")
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_geoip_management_contacts_only_ru_without_bootstrap_or_local_changes(self):
+        config.save_config(self.path, self.cfg)
+        previous = self.path.read_bytes()
+        profiles = self.path.parent / "vpn-clients"
+        profiles.mkdir()
+        saved = profiles / "user1.txt"
+        saved.write_text(USER_LINK)
+        for update, action in ((False, "setup-geoip"), (True, "update-geoip")):
+            with self.subTest(action=action), \
+                 mock.patch.object(workflows, "SSHSession", FakeSession), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                workflows.manage_geoip(self.cfg, self.path, resources(), update=update)
+            session = FakeSession.instances[-1]
+            self.assertEqual([(role, request["action"]) for role, request in session.requests], [("ru", action)])
+            self.assertTrue(all(role == "ru" for role, _ in session.commands))
+            self.assertFalse(any("/bootstrap.sh" in command or "apt-get" in command
+                                 for _, command in session.commands))
+            self.assertEqual(sum("rm -rf" in command for _, command in session.commands), 1)
+            self.assertEqual(self.path.read_bytes(), previous)
+            self.assertEqual(saved.read_text(), USER_LINK)
+
+    def test_initial_geoip_download_warning_keeps_schedule_success_distinct(self):
+        FakeSession.warn_geoip = True
+        with mock.patch.object(workflows, "SSHSession", FakeSession), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            result = workflows.manage_geoip(self.cfg, self.path, resources())
+        self.assertTrue(result["enabled"])
+        self.assertIn("Автообновление GeoIP включено", output.getvalue())
+        self.assertIn("сохранена прежняя база", output.getvalue())
+        self.assertNotIn("Первая проверка обновления GeoIP завершена", output.getvalue())
+
+    def test_geoip_failure_is_propagated_and_uploaded_files_are_cleaned(self):
+        FakeSession.fail_geoip = True
+        with mock.patch.object(workflows, "SSHSession", FakeSession), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(SetupError, "GeoIP failure"):
+            workflows.manage_geoip(self.cfg, self.path, resources(), update=True)
+        self.assertEqual(sum("rm -rf" in command for _, command in FakeSession.instances[-1].commands), 1)
+
+    def test_install_scheduler_failure_retains_profiles_and_explains_partial_result(self):
+        FakeSession.fail_geoip = True
+        with mock.patch.object(workflows, "SSHSession", FakeSession), \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             self.assertRaisesRegex(SetupError, "GeoIP failure"):
+            workflows.install_all(self.cfg, self.path, resources())
+        self.assertEqual((self.path.parent / "vpn-clients/user1.txt").read_text().strip(), USER_LINK)
+        self.assertIn("VPN уже настроен", output.getvalue())
+        self.assertIn("расписание автообновления GeoIP не удалось", output.getvalue())
+        self.assertEqual(sum("rm -rf" in command for _, command in FakeSession.instances[-1].commands), 2)
+
+    def test_geoip_missing_timer_confirmation_or_update_failure_is_not_success(self):
+        for result, update in (({"enabled": False}, False), ({"status": "failed"}, True)):
+            with self.subTest(result=result), \
+                 mock.patch.object(workflows, "SSHSession", FakeSession), \
+                 mock.patch.object(workflows, "invoke_worker", return_value=result), \
+                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SetupError):
+                workflows.manage_geoip(self.cfg, self.path, resources(), update=update)
 
     def test_bootstrap_enables_docker_and_excludes_original_interactive_runtime(self):
         prefix = transport.bootstrap_prefix(resources()["install_ru.sh"])

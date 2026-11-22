@@ -5,7 +5,7 @@ vpn_show_help() {
     cat <<'HELP'
 VPN Cascade — VLESS / REALITY через два VPS
 
-Использование: bash vpn.sh [--config /путь/vpn.cfg] [--diagnose] [--plain]
+Использование: bash vpn.sh [--config /путь/vpn.cfg] [--diagnose|--setup-geoip|--update-geoip] [--plain]
               bash vpn.sh --test [имя_теста ...]
               bash vpn.sh --build
 
@@ -13,8 +13,11 @@ VPN Cascade — VLESS / REALITY через два VPS
   Установить / настроить VPN — оба VPS автоматически по SSH root, TCP/22.
   Создать пользователя — отдельный профиль на российском VPS.
   Проверить трафик — диагностика и отчёты без переустановки VPN.
+  Автообновление GeoIP — ежедневный таймер на российском VPS.
 
 --diagnose   Проверить трафик с сохранённым vpn.cfg и завершить работу.
+--setup-geoip Включить ежедневный таймер обновления GeoIP (03:30–04:00 UTC).
+--update-geoip Проверить обновление GeoIP сейчас; ошибка даёт ненулевой код.
 --config     Использовать указанный JSON-файл параметров вместо ./vpn.cfg.
 --plain      Простой вывод без анимации и меню со стрелками.
 --test       Запустить локальные тесты; на VPS не подключается.

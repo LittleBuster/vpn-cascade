@@ -310,8 +310,10 @@ def execute(request, runtime=None, deployment=None):
         raise WorkerError("Запрос должен быть JSON-объектом.")
     role = request.get("role")
     action = request.get("action")
-    if role not in ("arm", "ru") or action not in ("install", "add-user", "status", "probe", "diagnose", "diagnostic-context"):
+    if role not in ("arm", "ru") or action not in ("install", "add-user", "status", "probe", "diagnose", "diagnostic-context", "setup-geoip", "update-geoip"):
         raise WorkerError("Неизвестная роль или действие.")
+    if action in ("setup-geoip", "update-geoip") and role != "ru":
+        raise WorkerError("Автообновление GeoIP настраивается только на российском узле.")
     runtime = runtime or load_runtime(request["installer"], role)
     if action == "probe":
         return {"ok": True, "role": role, "action": action,
@@ -337,6 +339,13 @@ def execute(request, runtime=None, deployment=None):
     if action == "diagnose":
         from traffic_tests import diagnose
         return diagnose(runtime, deployment, request)
+    if action in ("setup-geoip", "update-geoip"):
+        # The manager takes the installation lock only while changing state.
+        # The systemd service must run after that lock has been released.
+        from geoip_manager import configure, run_update
+        status = (configure(runtime, deployment, Path(__file__).with_name("geoip_update.py"))
+                  if action == "setup-geoip" else run_update(runtime, deployment))
+        return {"ok": True, "role": role, "action": action, **status}
     expected_exit_ip = request.get("expected_exit_ip")
     if expected_exit_ip:
         expected_exit_ip = runtime.public_ipv4(expected_exit_ip)
