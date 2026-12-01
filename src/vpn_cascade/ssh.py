@@ -67,6 +67,8 @@ class SSHSession:
     def run(self, role, command, payload=b"", stream=False, timeout=1800):
         if role not in ("ru", "arm"):
             raise SetupError("Неизвестная роль SSH.")
+        if role not in self.config["servers"]:
+            raise SetupError("В vpn.cfg отсутствует сервер " + role + ". Сначала сохраните его параметры через установку.")
         env = os.environ.copy()
         env.update({"SSH_ASKPASS": str(self.askpass), "SSH_ASKPASS_REQUIRE": "force",
                     "VPN_CONFIG_PATH": str(self.config_path), "VPN_SERVER_ROLE": role})

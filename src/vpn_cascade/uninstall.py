@@ -1,10 +1,11 @@
-"""Explicit, recoverable orchestration of VPN removal from both saved VPS."""
+"""Explicit, recoverable orchestration of VPN removal from selected VPS."""
 from pathlib import Path
 import tempfile
 
 from .config import server_address, validate_config
 from .errors import SetupError
 from .ssh import SSHSession
+from .targets import selected_roles
 from .transport import cleanup_remote, invoke_worker, upload_payload
 from .ui import UI
 
@@ -29,20 +30,28 @@ def _report_result(session, role, result):
         raise SetupError("Сервер не подтвердил полное удаление VPN; проверьте предупреждения и повторите удаление.")
 
 
-def uninstall_all(config, config_path, resources, assume_yes=False):
-    """Confirm first, then independently remove only project-owned data on each VPS.
+def uninstall_all(config, config_path, resources, assume_yes=False, target="all"):
+    """Confirm first, then remove project-owned data only on selected saved VPS.
 
     Neither local credentials nor exported client profiles are removed. A failed
     attempt can therefore be repeated even when its remote configuration is gone.
     This path intentionally skips installation prerequisites, DNS and TLS probes.
     """
+    roles = selected_roles(target)
     validate_config(config)
+    if target == "all":
+        roles = tuple(role for role in roles if role in config["servers"])
+    validate_config(config, roles=roles)
+    location = ("обоих серверов" if len(roles) == 2 else
+                "российского сервера" if roles[0] == "ru" else "зарубежного сервера")
+    warning_location = ("обоих VPS" if len(roles) == 2 else
+                        "российском VPS" if roles[0] == "ru" else "зарубежном VPS")
     config_path = Path(config_path)
-    UI.section("Удаление VPN с обоих серверов")
-    for role in ("ru", "arm"):
+    UI.section("Удаление VPN с " + location)
+    for role in roles:
         address = server_address(config["servers"][role]["host"], allow_domain=role == "ru")
         UI.info(SERVER_NAMES[role] + ": root@" + address)
-    UI.warning("Удаление необратимо: на обоих VPS будут удалены VPN, его настройки, ключи и профили пользователей.")
+    UI.warning("Удаление необратимо: на " + warning_location + " будут удалены VPN, его настройки, ключи и профили пользователей.")
     UI.detail("Общие службы Docker и посторонние приложения сохраняются. Локальные vpn.cfg и vpn-clients остаются для повторной попытки.")
     if not assume_yes:
         try:
@@ -59,7 +68,7 @@ def uninstall_all(config, config_path, resources, assume_yes=False):
         session = SSHSession(config, config_path, Path(temporary))
         directories = {}
         try:
-            for role in ("ru", "arm"):
+            for role in roles:
                 try:
                     with UI.step("Удаление VPN: " + SERVER_NAMES[role]):
                         directories[role] = upload_payload(session, role, resources)
@@ -72,12 +81,12 @@ def uninstall_all(config, config_path, resources, assume_yes=False):
                     UI.error(SERVER_NAMES[role] + ": " + message)
             if failures:
                 UI.warning("Удаление завершено с ошибками. Часть VPN уже могла быть удалена; сохранённые локальные данные позволяют повторить попытку.")
-                raise SetupError("Не удалось полностью удалить VPN с обоих серверов:\n" + "\n".join(failures))
+                raise SetupError("Не удалось полностью удалить VPN с " + location + ":\n" + "\n".join(failures))
         except KeyboardInterrupt:
             UI.warning("Удаление прервано. На VPS уже могли удалиться ключи и настройки; проверьте серверы или повторите удаление.")
             raise
         finally:
             cleanup_remote(session, directories)
-    UI.success("VPN удалён с обоих серверов.")
+    UI.success("VPN удалён с " + location + ".")
     UI.detail("Локальные vpn.cfg и vpn-clients сохранены.")
     return {"ok": True, "cancelled": False, "servers": results}

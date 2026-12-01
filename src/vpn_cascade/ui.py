@@ -60,11 +60,11 @@ def truncate(text, width):
 
 class Console:
     OPTIONS = (
-        ("1", "Установить / настроить VPN", "Оба сервера автоматически по SSH"),
+        ("1", "Установить / настроить VPN", "Выбор зарубежного, российского или обоих серверов"),
         ("2", "Создать пользователя", "Отдельная VLESS-ссылка для устройства"),
         ("3", "Проверить трафик", "Проверки соединения и подробный отчёт"),
         ("4", "Автообновление GeoIP", "Ежедневная проверка базы и откат при ошибке"),
-        ("5", "Удалить VPN с обоих серверов", "Удаление настроек и ключей с подтверждением DELETE"),
+        ("5", "Удалить VPN", "Выбор серверов и подтверждение DELETE"),
         ("0", "Выйти", "Завершить работу"),
     )
 
@@ -260,30 +260,33 @@ class Console:
                 self._activity = None
             self.success(title + "  ·  " + str(round(time.monotonic() - started, 1)) + " с")
 
-    def _menu_lines(self, selected):
+    def _menu_lines(self, selected, options=None, title=None, subtitle=None, exit_label="выход"):
+        options = self.OPTIONS if options is None else options
         width = max(1, min(76, self._columns() - 2))
         # At normal sizes each choice is a solid two-line rectangle. Very small
         # terminals keep the same keyboard controls in a compact single row.
-        compact = self._rows() < (6 + 3 * len(self.OPTIONS)) or width < 42
-        lines = [self._paint(truncate("  VPN  /  VLESS + REALITY", width), "bold"),
-                 self._paint(truncate("  Россия → Россия / зарубежный сервер", width), "muted"), ""]
-        for index, (_, title, subtitle) in enumerate(self.OPTIONS):
+        compact = self._rows() < (6 + 3 * len(options)) or width < 42
+        heading = "  " + (title or "VPN  /  VLESS + REALITY")
+        description = "  " + (subtitle or "Россия → Россия / зарубежный сервер")
+        lines = [self._paint(truncate(heading, width), "bold"),
+                 self._paint(truncate(description, width), "muted"), ""]
+        for index, (_, option_title, option_subtitle) in enumerate(options):
             active = index == selected
             prefix = "  › " if active else "    "
-            title_line = truncate(prefix + title, width)
+            title_line = truncate(prefix + option_title, width)
             if active:
                 title_line += " " * max(0, width - display_width(title_line))
                 title_line = self._paint(title_line, "selected")
             lines.append(title_line)
             if not compact:
-                subtitle_line = truncate("    " + subtitle, width)
+                subtitle_line = truncate("    " + option_subtitle, width)
                 if active:
                     subtitle_line += " " * max(0, width - display_width(subtitle_line))
                     subtitle_line = self._paint(subtitle_line, "selected")
                 else:
                     subtitle_line = self._paint(subtitle_line, "muted")
                 lines.extend((subtitle_line, ""))
-        lines.extend(("", self._paint(truncate("  ↑ ↓  выбор     Enter  открыть     Esc / Q  выход", width), "muted")))
+        lines.extend(("", self._paint(truncate("  ↑ ↓  выбор     Enter  открыть     Esc / Q  " + exit_label, width), "muted")))
         return lines
 
     def _read_key(self, fd):
@@ -311,26 +314,52 @@ class Console:
                 b"\x1b[F": "end", b"\x1bOF": "end", b"\x1b[4~": "end",
                 b"\x1b": "escape"}.get(sequence, "")
 
-    def _plain_menu(self):
-        self.banner()
-        for key, title, _ in self.OPTIONS:
-            self._line("  " + key + " — " + title)
+    def _plain_menu(self, options=None, title=None, subtitle=None):
+        options = self.OPTIONS if options is None else options
+        if title is None:
+            self.banner()
+        else:
+            self.section(title)
+            if subtitle:
+                self.detail(subtitle)
+        for key, option_title, _ in options:
+            self._line("  " + key + " — " + option_title)
+        keys = [key for key, _, _ in options]
         while True:
             choice = self.prompt("Выберите действие").strip().lower()
             if choice in ("q", "quit", "exit", "выход"):
                 return "0"
-            if choice in {key for key, _, _ in self.OPTIONS}:
+            if choice in keys:
                 return choice
-            self.warning("Введите 1, 2, 3, 4, 5 или 0.")
+            self.warning("Введите " + ", ".join(keys[:-1]) + " или " + keys[-1] + ".")
 
-    def menu(self):
+    def menu(self, options=None, title=None, subtitle=None, exit_label="выход", selected=0):
+        return self._choose(options=options, title=title, subtitle=subtitle,
+                            exit_label=exit_label, selected=selected)
+
+    def select_servers(self, action):
+        """Use the same arrow-driven menu for the selected operation's scope."""
+        options = (
+            ("1", "Зарубежный сервер", "Только зарубежный узел"),
+            ("2", "Российский сервер", "Только российский узел"),
+            ("3", "Все серверы", "Российский и зарубежный узлы"),
+            ("0", "Назад", "Вернуться в главное меню"),
+        )
+        title = "Установка VPN: выбор серверов" if action == "install" else "Удаление VPN: выбор серверов"
+        choice = self._choose(options=options, title=title, subtitle="Выберите, какие серверы изменить",
+                              exit_label="назад", selected=2)
+        return {"1": "arm", "2": "ru", "3": "all", "0": None}[choice]
+
+    def _choose(self, options=None, title=None, subtitle=None, exit_label="выход", selected=0):
+        options = self.OPTIONS if options is None else options
+        if not options or not 0 <= selected < len(options):
+            raise ValueError("Invalid menu options or selected index")
         if not self.interactive:
-            return self._plain_menu()
+            return self._plain_menu(options=options, title=title, subtitle=subtitle)
         import termios
         import tty
         fd = self.input_stream.fileno()
         previous = termios.tcgetattr(fd)
-        selected = 0
         rendered = 0
         dimensions = None
         try:
@@ -345,7 +374,8 @@ class Console:
                     self._write("\n")
                     rendered = 0
                 dimensions = size
-                lines = self._menu_lines(selected)
+                lines = self._menu_lines(selected, options=options, title=title,
+                                         subtitle=subtitle, exit_label=exit_label)
                 if rendered:
                     self._write("\x1b[" + str(rendered) + "A")
                 for line in lines:
@@ -355,15 +385,15 @@ class Console:
                 rendered = max(rendered, len(lines))
                 key = self._read_key(fd)
                 if key == "up":
-                    selected = (selected - 1) % len(self.OPTIONS)
+                    selected = (selected - 1) % len(options)
                 elif key in ("down", "\t"):
-                    selected = (selected + 1) % len(self.OPTIONS)
+                    selected = (selected + 1) % len(options)
                 elif key == "home":
                     selected = 0
                 elif key == "end":
-                    selected = len(self.OPTIONS) - 1
+                    selected = len(options) - 1
                 elif key in ("\r", "\n"):
-                    return self.OPTIONS[selected][0]
+                    return options[selected][0]
                 elif key in ("escape", "q", "Q"):
                     return "0"
                 elif key == "\x03":

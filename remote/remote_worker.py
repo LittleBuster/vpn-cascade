@@ -331,6 +331,7 @@ def execute(request, runtime=None, deployment=None):
         if role == "arm":
             result["endpoint"]["uuid"] = state["service_uuid"]
             result["allowed_ru_ip"] = state["ru_ip"]
+            result["link"] = runtime.make_vless_link(runtime.endpoint(state), state["service_uuid"], "ru-uplink")
         else:
             result["users"] = [{"name": item["name"], "uuid": item["uuid"]} for item in state["users"]]
             if state["users"]:

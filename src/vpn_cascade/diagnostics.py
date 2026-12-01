@@ -8,7 +8,7 @@ import secrets
 import socket
 import tempfile
 
-from .config import atomic_private
+from .config import atomic_private, validate_config
 from .errors import SetupError
 from .profiles import inspect_local_profiles
 from .ssh import SSHSession
@@ -129,6 +129,7 @@ def write_traffic_report(config_path, report):
 
 def diagnose_traffic(config, config_path, resources):
     """Upload diagnostic code only; never invoke bootstrap, install or add-user."""
+    validate_config(config, roles=("arm", "ru"))
     UI.section("Диагностика трафика")
     report = {"created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "checks": [], "hints": []}
     hidden = list(diagnostic_secrets(config))

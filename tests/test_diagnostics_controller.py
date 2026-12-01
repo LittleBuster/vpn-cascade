@@ -311,6 +311,7 @@ class DiagnosticWorkerReadOnlyTests(unittest.TestCase):
                      armenia=contexts["ru"]["armenia"])
         runtime = types.SimpleNamespace(endpoint=lambda value: {key: value[key] for key in
                                        ("host", "port", "sni", "public_key", "short_id")})
+        runtime.make_vless_link = mock.Mock(return_value="vless://fixture-uplink")
         runtime.run_command = mock.Mock(side_effect=AssertionError("No docker pull or shell mutation"))
         deployment = mock.Mock()
         deployment.load_state.return_value = state
@@ -330,6 +331,9 @@ class DiagnosticWorkerReadOnlyTests(unittest.TestCase):
                 self.assertNotIn("DO-NOT-RETURN-PRIVATE-KEY", json.dumps(result))
                 if role == "arm":
                     self.assertEqual(result["endpoint"]["uuid"], ARM_UUID)
+                    self.assertEqual(result["link"], "vless://fixture-uplink")
+                    runtime.make_vless_link.assert_called_once_with(
+                        runtime.endpoint(deployment.load_state.return_value), ARM_UUID, "ru-uplink")
                 else:
                     self.assertEqual(result["users"], [{"name": "user1", "uuid": RU_UUID}])
 

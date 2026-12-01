@@ -5,10 +5,11 @@ from pathlib import Path
 import socket
 import tempfile
 
-from .config import domain_name, public_ipv4, server_address, user_name, validate_config
+from .config import domain_name, public_ipv4, save_config, server_address, user_name, validate_config
 from .errors import SetupError
 from .profiles import save_profiles
 from .ssh import SSHSession
+from .targets import selected_roles
 from .transport import cleanup_remote, invoke_worker, preflight, upload_payload
 from .ui import UI
 
@@ -23,16 +24,25 @@ def operation_step(current, total, title):
 
 
 
-def validate_install_config(config):
-    """Check every user choice and RU DNS before changing either VPS."""
-    validate_config(config)
+def validate_install_config(config, target="all"):
+    """Validate chosen nodes and the existing peer needed by a RU-only install."""
+    roles = selected_roles(target)
+    required = ("ru", "arm") if "ru" in roles else ("arm",)
+    validate_config(config, roles=required)
     prepared = copy.deepcopy(config)
-    for role in ("arm", "ru"):
+    for role in required:
         server = prepared["servers"][role]
         server["host"] = server_address(server["host"], allow_domain=role == "ru")
+        if role not in roles:
+            continue
         if "sni" not in server:
-            raise SetupError("Перед установкой укажите REALITY-домен маскировки отдельно для обоих серверов.")
+            raise SetupError("Перед установкой укажите REALITY-домен маскировки выбранного сервера: " + role + ".")
         server["sni"] = domain_name(server["sni"])
+    if target == "arm":
+        prepared["ru_egress_ip"] = public_ipv4(prepared.get("ru_egress_ip", ""))
+        if prepared["ru_egress_ip"] == prepared["servers"]["arm"]["host"]:
+            raise SetupError("Исходящий IPv4 российского узла должен отличаться от адреса зарубежного VPS.")
+        return prepared
     ru_host = prepared["servers"]["ru"]["host"]
     try:
         public_ipv4(ru_host)
@@ -54,8 +64,12 @@ def validate_install_config(config):
     return prepared
 
 
-def install_all(config, config_path, resources):
-    config = validate_install_config(config)
+def install_all(config, config_path, resources, target="all"):
+    config = validate_install_config(config, target=target)
+    if target == "arm":
+        return _install_arm(config, config_path, resources)
+    if target == "ru":
+        return _install_ru(config, config_path, resources)
     UI.section("Установка двух серверов")
     with tempfile.TemporaryDirectory(prefix="vpn-super-") as temporary:
         session = SSHSession(config, config_path, Path(temporary))
@@ -76,6 +90,8 @@ def install_all(config, config_path, resources):
             with operation_step(6, 11, "Исходящий IPv4 российского сервера"):
                 probe = invoke_worker(session, directories["ru"], "ru", "probe")
                 ru_ip = public_ipv4(probe["exit_ip"])
+                config["ru_egress_ip"] = ru_ip
+                save_config(config_path, config)
             UI.info("Российский исходящий IPv4: " + ru_ip)
             with operation_step(7, 11, "Настройка зарубежного сервера"):
                 arm = invoke_worker(session, directories["arm"], "arm", "install",
@@ -113,8 +129,101 @@ def install_all(config, config_path, resources):
             cleanup_remote(session, directories)
 
 
+def _install_arm(config, config_path, resources):
+    """Prepare only the foreign node; the RU source address is an explicit choice."""
+    UI.section("Установка зарубежного сервера")
+    UI.info("Разрешённый исходящий IPv4 российского узла: " + config["ru_egress_ip"])
+    with tempfile.TemporaryDirectory(prefix="vpn-arm-") as temporary:
+        session = SSHSession(config, config_path, Path(temporary))
+        directories = {}
+        try:
+            with operation_step(1, 4, "Зарубежный сервер: SSH root"):
+                preflight(session, "arm")
+            with operation_step(2, 4, "Зарубежный сервер: зависимости и Docker"):
+                directories["arm"] = upload_payload(session, "arm", resources)
+                session.run("arm", "bash " + directories["arm"] + "/bootstrap.sh", stream=True, timeout=2400)
+            with operation_step(3, 4, "Зарубежный сервер: проверка REALITY-домена"):
+                invoke_worker(session, directories["arm"], "arm", "check-target", sni=config["servers"]["arm"]["sni"])
+            with operation_step(4, 4, "Настройка зарубежного сервера"):
+                result = invoke_worker(session, directories["arm"], "arm", "install",
+                                       host=config["servers"]["arm"]["host"],
+                                       ru_egress_ip=config["ru_egress_ip"],
+                                       sni=config["servers"]["arm"]["sni"], manage_firewall=True)
+            UI.success("Зарубежный сервер настроен.")
+            UI.detail("При изменении его адреса, ключей или маски REALITY выберите установку российского сервера, чтобы обновить связь между узлами.")
+            return result
+        finally:
+            cleanup_remote(session, directories)
+
+
+def _install_ru(config, config_path, resources):
+    """Use an installed foreign peer without applying, recovering or pulling on it."""
+    UI.section("Установка российского сервера")
+    UI.detail("С зарубежного узла будут прочитаны служебный профиль и разрешённый IPv4 источника.")
+    with tempfile.TemporaryDirectory(prefix="vpn-ru-") as temporary:
+        session = SSHSession(config, config_path, Path(temporary))
+        directories = {}
+        try:
+            with operation_step(1, 9, "Российский сервер: SSH root"):
+                preflight(session, "ru")
+            with operation_step(2, 9, "Чтение настроек установленного зарубежного узла"):
+                directories["arm"] = upload_payload(session, "arm", resources)
+                arm = invoke_worker(session, directories["arm"], "arm", "diagnostic-context")
+                if not isinstance(arm, dict) or arm.get("ok") is not True or arm.get("installed") is not True:
+                    raise SetupError("Зарубежный VPN ещё не установлен. Сначала выберите зарубежный сервер или все серверы.")
+                if not isinstance(arm.get("link"), str) or not arm["link"].startswith("vless://"):
+                    raise SetupError("Не удалось прочитать служебный профиль зарубежного сервера. Сначала настройте зарубежный узел.")
+                allowed_ru_ip = public_ipv4(arm.get("allowed_ru_ip", ""))
+                exit_probe = invoke_worker(session, directories["arm"], "arm", "probe")
+                arm_exit_ip = public_ipv4(exit_probe["exit_ip"])
+            with operation_step(3, 9, "Российский сервер: зависимости и Docker"):
+                directories["ru"] = upload_payload(session, "ru", resources)
+                session.run("ru", "bash " + directories["ru"] + "/bootstrap.sh", stream=True, timeout=2400)
+            with operation_step(4, 9, "Российский сервер: проверка REALITY-домена"):
+                invoke_worker(session, directories["ru"], "ru", "check-target", sni=config["servers"]["ru"]["sni"])
+            with operation_step(5, 9, "Проверка разрешённого исходящего IPv4 российского сервера"):
+                probe = invoke_worker(session, directories["ru"], "ru", "probe")
+                ru_ip = public_ipv4(probe["exit_ip"])
+                config["ru_egress_ip"] = ru_ip
+                save_config(config_path, config)
+                if ru_ip != allowed_ru_ip:
+                    raise SetupError("Российский сервер выходит через " + ru_ip + ", а зарубежный узел разрешает " + allowed_ru_ip +
+                                     ". Сначала настройте зарубежный сервер с разрешённым исходящим IPv4 " + ru_ip + ".")
+            with operation_step(6, 9, "Российский сервер и проверка полной цепочки"):
+                ru = invoke_worker(session, directories["ru"], "ru", "install",
+                                   host=config["servers"]["ru"]["host"], armenia_link=arm["link"],
+                                   expected_exit_ip=arm_exit_ip, user_name="user1", manage_firewall=True,
+                                   sni=config["servers"]["ru"]["sni"])
+            with operation_step(7, 9, "Сохранение клиентских профилей"):
+                save_profiles(config_path, ru)
+            UI.success("Российский узел настроен; проверка выхода через зарубежный сервер пройдена.")
+            try:
+                with operation_step(8, 9, "Включение ежедневного автообновления GeoIP"):
+                    result = invoke_worker(session, directories["ru"], "ru", "setup-geoip")
+                    _show_geoip_result(result)
+            except (SetupError, OSError, KeyError, ValueError):
+                UI.warning("VPN уже настроен; включить расписание автообновления GeoIP не удалось.")
+                raise
+            with operation_step(9, 9, "Доступность российского VPN-порта с этого компьютера"):
+                _check_entry_port(config, ru)
+            return ru
+        finally:
+            cleanup_remote(session, directories)
+
+
+def _check_entry_port(config, result):
+    try:
+        with socket.create_connection((config["servers"]["ru"]["host"], result["endpoint"]["port"]), timeout=10):
+            pass
+    except OSError:
+        UI.warning("Российский VPN-порт с этого компьютера не ответил. Внутренняя проверка цепочки прошла; "
+                   "проверьте входящий TCP/" + str(result["endpoint"]["port"]) +
+                   " в security group провайдера или ограничения вашей сети.")
+
+
 
 def create_user(config, config_path, resources, name):
+    validate_config(config, roles=("ru",))
     UI.section("Создание пользователя: " + name)
     with tempfile.TemporaryDirectory(prefix="vpn-super-") as temporary:
         session = SSHSession(config, config_path, Path(temporary))
@@ -159,6 +268,7 @@ def _show_geoip_result(result, update=False):
 
 def manage_geoip(config, config_path, resources, update=False):
     """Manage the RU updater without ARM, bootstrap, apt or credential prompts."""
+    validate_config(config, roles=("ru",))
     title = "Обновление GeoIP сейчас" if update else "Ежедневное автообновление GeoIP"
     action = "update-geoip" if update else "setup-geoip"
     UI.section(title)

@@ -352,6 +352,7 @@ class UninstallCliTests(UninstallFixture):
     def test_menu_fifth_item_uses_confirmation_by_default(self):
         with mock.patch.object(cli, "read_resources", return_value={}), \
              mock.patch.object(cli.UI, "menu", side_effect=["5", "0"]), \
+             mock.patch.object(cli.UI, "select_servers", return_value="all"), \
              mock.patch.object(cli, "prompt_config") as credentials, \
              mock.patch.object(cli, "uninstall_all", return_value={"cancelled": True, "ok": False}) as remove, \
              contextlib.redirect_stdout(io.StringIO()):

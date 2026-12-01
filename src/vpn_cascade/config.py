@@ -1,5 +1,6 @@
 """Private local configuration, validation and interactive credential prompts."""
 import contextlib
+import copy
 import fcntl
 import getpass
 import ipaddress
@@ -12,6 +13,7 @@ import stat
 import tempfile
 
 from .errors import SetupError
+from .targets import selected_roles
 from .ui import UI
 
 
@@ -69,15 +71,25 @@ def user_name(value):
 
 
 
-def validate_config(data):
+def validate_config(data, roles=None):
     if not isinstance(data, dict) or data.get("version") != 1:
         raise SetupError("Неверный формат vpn.cfg: требуется JSON версии 1.")
     servers = data.get("servers")
-    if not isinstance(servers, dict):
+    if not isinstance(servers, dict) or not servers:
         raise SetupError("В vpn.cfg отсутствует раздел servers.")
+    if any(role not in ("arm", "ru") for role in servers):
+        raise SetupError("В vpn.cfg указана неизвестная роль сервера.")
+    try:
+        required = () if roles is None else ((roles,) if isinstance(roles, str) else tuple(roles))
+    except TypeError:
+        raise SetupError("Неизвестная роль требуемого сервера.") from None
+    if any(role not in ("arm", "ru") for role in required):
+        raise SetupError("Неизвестная роль требуемого сервера.")
+    for role in required:
+        if role not in servers:
+            raise SetupError("В vpn.cfg отсутствует сервер " + role + ". Сначала сохраните его параметры через установку.")
     addresses = {}
-    for role in ("arm", "ru"):
-        server = servers.get(role)
+    for role, server in servers.items():
         if not isinstance(server, dict):
             raise SetupError("В vpn.cfg отсутствует сервер " + role)
         addresses[role] = server_address(server.get("host", ""), allow_domain=role == "ru")
@@ -86,8 +98,10 @@ def validate_config(data):
         password = server.get("password")
         if not isinstance(password, str) or not password or any(c in password for c in "\r\n\0"):
             raise SetupError("Пароль root должен быть непустым, без переводов строки и NUL.")
-    if addresses["arm"] == addresses["ru"]:
+    if len(addresses) == 2 and addresses["arm"] == addresses["ru"]:
         raise SetupError("Для российского и зарубежного узлов нужны разные адреса.")
+    if "ru_egress_ip" in data:
+        public_ipv4(data["ru_egress_ip"])
     return data
 
 
@@ -140,42 +154,69 @@ def save_config(path, data):
 
 
 
-def prompt_config(config_path):
-    UI.section("Подключение к серверам")
-    UI.detail("Логин root · SSH 22 · Enter оставляет сохранённое значение")
-    UI.detail("REALITY-домен маскировки — сайт с TLS 1.3, без https://, порта и пути.")
-    previous = load_config(config_path)
-    servers = {}
-    for role, title in (("arm", "зарубежного"), ("ru", "российского")):
-        saved = previous["servers"][role] if previous else {}
-        while True:
-            label = ("IPv4 зарубежного сервера" if role == "arm" else
-                     "Адрес российского сервера (IPv4 или домен)")
-            host = UI.prompt(label, default=saved.get("host")).strip()
-            try:
-                host = server_address(host, allow_domain=role == "ru")
-                break
-            except SetupError as error:
-                UI.error(str(error))
-        use_saved = saved and host == server_address(saved["host"], allow_domain=role == "ru")
-        prompt = "Пароль root " + title + " сервера" + (" [Enter — сохранённый]" if use_saved else "") + ": "
-        while True:
-            password = getpass.getpass(prompt)
-            if not password and use_saved:
-                password = saved["password"]
-            if password and not any(c in password for c in "\r\n\0"):
-                break
-            UI.error("Введите непустой пароль без переводов строки.")
+def _prompt_server(role, saved, ask_sni=True):
+    """Ask only the chosen node's values, retaining its unrelated metadata."""
+    title = "зарубежного" if role == "arm" else "российского"
+    while True:
+        label = ("IPv4 зарубежного сервера" if role == "arm" else
+                 "Адрес российского сервера (IPv4 или домен)")
+        host = UI.prompt(label, default=saved.get("host")).strip()
+        try:
+            host = server_address(host, allow_domain=role == "ru")
+            break
+        except SetupError as error:
+            UI.error(str(error))
+    use_saved = saved and host == server_address(saved["host"], allow_domain=role == "ru")
+    prompt = "Пароль root " + title + " сервера" + (" [Enter — сохранённый]" if use_saved else "") + ": "
+    while True:
+        password = getpass.getpass(prompt)
+        if not password and use_saved:
+            password = saved["password"]
+        if password and not any(c in password for c in "\r\n\0"):
+            break
+        UI.error("Введите непустой пароль без переводов строки.")
+    result = copy.deepcopy(saved)
+    result.update(host=host, password=password)
+    if ask_sni:
         while True:
             default_sni = saved.get("sni", DEFAULT_SNIS[role])
             sni = UI.prompt("REALITY-домен маскировки " + title + " сервера", default=default_sni)
             try:
-                sni = domain_name(sni)
+                result["sni"] = domain_name(sni)
                 break
             except SetupError as error:
                 UI.error(str(error))
-        servers[role] = {"host": host, "password": password, "sni": sni}
-    config = {"version": 1, "servers": servers}
+    return result
+
+
+def prompt_config(config_path, target="all"):
+    roles = selected_roles(target)
+    UI.section("Подключение к серверам")
+    UI.detail("Логин root · SSH 22 · Enter оставляет сохранённое значение")
+    UI.detail("REALITY-домен маскировки — сайт с TLS 1.3, без https://, порта и пути.")
+    config = copy.deepcopy(load_config(config_path) or {"version": 1, "servers": {}})
+    servers = config["servers"]
+    for role in ("arm", "ru"):
+        if role in roles:
+            servers[role] = _prompt_server(role, servers.get(role, {}))
+    if target == "ru" and "arm" not in servers:
+        UI.detail("Для российского узла нужны параметры уже установленного зарубежного сервера.")
+        UI.detail("С него будет прочитан служебный профиль; его VPN изменяться не будет.")
+        servers["arm"] = _prompt_server("arm", {}, ask_sni=False)
+    if target == "arm":
+        default_egress = config.get("ru_egress_ip")
+        if default_egress is None and "ru" in servers:
+            with contextlib.suppress(SetupError):
+                default_egress = public_ipv4(servers["ru"]["host"])
+        UI.detail("Укажите фактический исходящий IPv4 российского VPS: только он будет допущен к зарубежному VPN.")
+        UI.detail("Российский сервер при этой установке не изменяется; подключение к нему по SSH не требуется.")
+        while True:
+            value = UI.prompt("Разрешённый исходящий IPv4 российского сервера", default=default_egress)
+            try:
+                config["ru_egress_ip"] = public_ipv4(value)
+                break
+            except SetupError as error:
+                UI.error(str(error))
     save_config(config_path, config)
     UI.success("Параметры сохранены в " + str(config_path) + " (права 600).")
     return config
