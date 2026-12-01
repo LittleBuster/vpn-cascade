@@ -10,6 +10,7 @@ from .diagnostics import diagnose_traffic
 from .errors import SetupError
 from .resources import read_resources
 from .ui import Console, UI
+from .uninstall import uninstall_all
 from .workflows import create_user, install_all, manage_geoip
 
 
@@ -21,8 +22,12 @@ def main(argv=None):
     actions.add_argument("--diagnose", action="store_true", help="Проверить трафик без установки и выйти")
     actions.add_argument("--setup-geoip", action="store_true", help="Включить ежедневное автообновление GeoIP на российском VPS")
     actions.add_argument("--update-geoip", action="store_true", help="Проверить обновление GeoIP на российском VPS сейчас")
+    actions.add_argument("--uninstall", action="store_true", help="Полностью удалить VPN с обоих сохранённых VPS")
+    parser.add_argument("--yes", action="store_true", help="Пропустить подтверждение DELETE только вместе с --uninstall")
     parser.add_argument("--plain", action="store_true", help="Простой текстовый вывод без анимации и управления стрелками")
     args = parser.parse_args(argv)
+    if args.yes and not args.uninstall:
+        parser.error("--yes допускается только вместе с --uninstall")
     if args.plain:
         os.environ["VPN_PLAIN"] = "1"
     launcher = Path(args.launcher).resolve()
@@ -32,7 +37,7 @@ def main(argv=None):
     if not shutil.which("ssh"):
         raise SetupError("Не найден OpenSSH client.")
     resources = read_resources()
-    if args.diagnose or args.setup_geoip or args.update_geoip:
+    if args.diagnose or args.setup_geoip or args.update_geoip or args.uninstall:
         UI.banner()
         config = load_config(config_path)
         if config is None:
@@ -41,6 +46,9 @@ def main(argv=None):
             if args.diagnose:
                 report = diagnose_traffic(config, config_path, resources)
                 return 1 if report["counts"]["fail"] or report.get("complete") is False else 0
+            if args.uninstall:
+                uninstall_all(config, config_path, resources, assume_yes=args.yes)
+                return 0
             manage_geoip(config, config_path, resources, update=args.update_geoip)
         return 0
     while True:
@@ -48,7 +56,7 @@ def main(argv=None):
         if choice == "0":
             UI.info("До встречи.")
             return 0
-        if choice not in ("1", "2", "3", "4"):
+        if choice not in ("1", "2", "3", "4", "5"):
             UI.warning("Выберите действие из меню.")
             continue
         try:
@@ -63,6 +71,8 @@ def main(argv=None):
                         diagnose_traffic(config, config_path, resources)
                     elif choice == "4":
                         manage_geoip(config, config_path, resources)
+                    elif choice == "5":
+                        uninstall_all(config, config_path, resources)
                     else:
                         name = user_name(UI.prompt("Имя нового пользователя").strip())
                         create_user(config, config_path, resources, name)
@@ -77,7 +87,7 @@ def run(argv=None):
     try:
         return main(argv)
     except (KeyboardInterrupt, EOFError):
-        UI.warning("Остановлено. Сохранённые ключи и пользователи не удаляются.")
+        UI.warning("Операция остановлена. Проверьте результат перед повторным запуском.")
         return 130
     except (SetupError, OSError) as error:
         Console(stream=sys.stderr).error("Ошибка: " + str(error))

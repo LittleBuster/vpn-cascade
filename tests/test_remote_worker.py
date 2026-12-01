@@ -182,6 +182,22 @@ class WorkerTests(unittest.TestCase):
             result = worker.execute(self.request(action="probe"), self.runtime)
         self.assertEqual(result["exit_ip"], "8.8.4.4")
 
+    def test_target_check_is_read_only_before_deployment_or_locking(self):
+        for role, target in (("arm", "www.microsoft.com"), ("ru", "ya.ru")):
+            with self.subTest(role=role), \
+                 mock.patch.object(self.runtime, "Deployment", side_effect=AssertionError("No deployment mutation")), \
+                 mock.patch.object(self.runtime, "check_target") as check:
+                result = worker.execute(self.request(role, action="check-target", sni=target), self.runtime)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["sni"], target)
+            check.assert_called_once_with(target)
+
+    def test_failed_target_check_does_not_construct_deployment(self):
+        with mock.patch.object(self.runtime, "Deployment", side_effect=AssertionError("No deployment mutation")), \
+             mock.patch.object(self.runtime, "check_target", side_effect=self.runtime.SetupError("TLS unavailable")):
+            with self.assertRaisesRegex(self.runtime.SetupError, "TLS unavailable"):
+                worker.execute(self.request(action="check-target", sni="chosen.example.com"), self.runtime)
+
     def test_missing_state_status_has_no_install_side_effects(self):
         dep = FakeDeployment(self.temp.name)
         result = worker.execute(self.request(action="status"), self.runtime, dep)
@@ -192,11 +208,12 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(self.runtime.SetupError):
             worker.reconcile_state(self.runtime, "arm", self.arm, self.request("arm", ru_egress_ip=self.arm["host"]))
 
-    def test_new_install_automatically_uses_second_reachable_tls_target(self):
-        with mock.patch.object(self.runtime, "check_target", side_effect=[self.runtime.SetupError("microsoft unavailable"), None]) as check:
-            target = worker.select_new_target(self.runtime, {})
-        self.assertEqual(target, "www.apple.com")
-        self.assertEqual(check.call_args_list[0].args, (self.runtime.DEFAULT_SNI,))
+    def test_new_install_uses_independent_role_defaults(self):
+        for role, expected in (("arm", "www.microsoft.com"), ("ru", "ya.ru")):
+            with self.subTest(role=role), mock.patch.object(self.runtime, "check_target") as check:
+                target = worker.select_new_target(self.runtime, {"role": role})
+            self.assertEqual(target, expected)
+            check.assert_called_once_with(expected)
 
     def test_explicit_target_is_never_silently_rotated(self):
         with mock.patch.object(self.runtime, "check_target", side_effect=self.runtime.SetupError("unreachable")) as check:
@@ -204,12 +221,68 @@ class WorkerTests(unittest.TestCase):
                 worker.select_new_target(self.runtime, {"sni": "example.com"})
         self.assertEqual(check.call_count, 1)
 
-    def test_all_targets_unreachable_never_applies_new_state(self):
+    def test_default_target_failure_never_rotates_or_applies_new_state(self):
         dep = FakeDeployment(self.temp.name)
-        with mock.patch.object(self.runtime, "check_port"), mock.patch.object(self.runtime, "check_target", side_effect=self.runtime.SetupError("TLS unavailable")):
-            with self.assertRaisesRegex(self.runtime.SetupError, "Ни один"):
+        with mock.patch.object(self.runtime, "check_port"), mock.patch.object(self.runtime, "check_target", side_effect=self.runtime.SetupError("TLS unavailable")) as check:
+            with self.assertRaisesRegex(self.runtime.SetupError, "TLS unavailable"):
                 worker.execute(self.request("arm"), self.runtime, dep)
         self.assertEqual(dep.applied, [])
+        check.assert_called_once_with("www.microsoft.com")
+
+    def test_new_ru_domain_survives_profiles_and_loopback_entry_probe(self):
+        dep = FakeDeployment(self.temp.name)
+        with mock.patch.object(self.runtime, "check_port"), \
+             mock.patch.object(self.runtime, "check_target") as target, \
+             mock.patch.object(worker, "check_arm_tcp"), \
+             mock.patch.object(worker, "probe_channel", return_value={"exit_ip": "9.9.9.9"}) as probe:
+            result = worker.execute(self.request(host="VPN.Example.COM.", sni="chosen-ru.example.com"), self.runtime, dep)
+        saved = dep.applied[-1]
+        self.assertEqual(saved["host"], "vpn.example.com")
+        self.assertEqual(saved["sni"], "chosen-ru.example.com")
+        target.assert_called_once_with("chosen-ru.example.com")
+        profile = result["profiles"][0]
+        self.assertIn("@vpn.example.com:", profile["link"])
+        self.assertEqual(profile["config"]["outbounds"][0]["settings"]["address"], "vpn.example.com")
+        self.assertEqual(self.runtime.parse_vless_link(profile["link"], allow_domain=True)["uuid"], saved["users"][0]["uuid"])
+        with self.assertRaises(self.runtime.SetupError):
+            self.runtime.parse_vless_link(profile["link"])
+        self.assertEqual(probe.call_args.args[2]["host"], "127.0.0.1")
+        self.assertEqual(probe.call_args.args[2]["uuid"], saved["users"][0]["uuid"])
+
+    def test_reconfigure_ru_domain_and_mask_keeps_identity_and_geoip(self):
+        previous = {**self.ru, "geoip_updates": True}
+        dep = FakeDeployment(self.temp.name, previous)
+        with mock.patch.object(self.runtime, "check_target") as target, \
+             mock.patch.object(worker, "check_arm_tcp"), \
+             mock.patch.object(worker, "probe_channel", return_value={"exit_ip": "9.9.9.9"}):
+            result = worker.execute(self.request(host="vpn.example.com", sni="ya.ru"), self.runtime, dep)
+        saved = dep.applied[-1]
+        self.assertEqual(saved["host"], "vpn.example.com")
+        self.assertEqual(saved["sni"], "ya.ru")
+        for field in ("users", "private_key", "public_key", "short_id", "port", "image", "geoip_updates"):
+            self.assertEqual(saved[field], previous[field], field)
+        self.assertTrue(result["reused_state"])
+        target.assert_called_once_with("ya.ru")
+
+    def test_foreign_endpoint_still_requires_ip_and_explicit_sni_is_exact(self):
+        dep = FakeDeployment(self.temp.name)
+        with mock.patch.object(self.runtime, "check_port"), mock.patch.object(self.runtime, "check_target") as target:
+            with self.assertRaises(self.runtime.SetupError):
+                worker.new_state(self.runtime, "arm", self.request("arm", host="arm.example.com"), dep)
+            state = worker.new_state(self.runtime, "arm", self.request("arm", sni="chosen-arm.example.com"), dep)
+        target.assert_called_once_with("chosen-arm.example.com")
+        self.assertEqual(state["sni"], "chosen-arm.example.com")
+        self.assertEqual(state["ru_ip"], "1.1.1.1")
+
+    def test_add_user_on_domain_endpoint_retains_domain_and_mask(self):
+        previous = {**self.ru, "host": "vpn.example.com", "sni": "chosen-ru.example.com"}
+        dep = FakeDeployment(self.temp.name, previous)
+        with mock.patch.object(worker, "probe_channel", return_value={"exit_ip": "9.9.9.9"}):
+            result = worker.execute(self.request(action="add-user", user_name="domain-client"), self.runtime, dep)
+        self.assertEqual(dep.state["host"], previous["host"])
+        self.assertEqual(dep.state["sni"], previous["sni"])
+        self.assertIn("@vpn.example.com:", result["profiles"][0]["link"])
+        self.assertIn("sni=chosen-ru.example.com", result["profiles"][0]["link"])
 
     def test_ufw_rule_only_for_expected_source_and_port(self):
         with mock.patch.object(worker.shutil, "which", return_value="/usr/sbin/ufw"), mock.patch.object(worker, "command", side_effect=["Status: active", "Rule inserted"]) as commands:

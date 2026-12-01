@@ -27,7 +27,7 @@ import uuid
 VERSION = 1
 XRAY_VERSION = "26.11.9"
 DEFAULT_IMAGE = "ghcr.io/xtls/xray-core:" + XRAY_VERSION
-DEFAULT_SNI = "www.microsoft.com"
+DEFAULT_SNIS = {"arm": "www.microsoft.com", "ru": "ya.ru"}
 FLOW = "xtls-rprx-vision"
 FLOW_UDP = FLOW + "-udp443"
 RU_DNS_HOST = "common.dot.dns.yandex.net"
@@ -69,6 +69,8 @@ def atomic_write(path, content, mode=0o600):
 
 
 def public_ipv4(value):
+    if not isinstance(value, str):
+        raise SetupError("Укажите внешний IPv4, например 1.2.3.4.")
     try:
         address = ipaddress.IPv4Address(value.strip())
     except ipaddress.AddressValueError:
@@ -89,21 +91,40 @@ def port_number(value):
 
 
 def domain_name(value):
-    value = value.strip().rstrip(".").lower()
-    if len(value) > 253 or "." not in value:
+    if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SetupError("Укажите DNS-имя сайта без https:// и без пути.")
+    value = value.strip().lower()
+    if value.endswith("."):
+        value = value[:-1]
+    if "." not in value:
         raise SetupError("Укажите DNS-имя сайта без https:// и без пути.")
     try:
         value = value.encode("idna").decode("ascii")
     except UnicodeError:
         raise SetupError("Некорректное DNS-имя.") from None
-    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
-           for part in value.split(".")):
+    labels = value.split(".")
+    if (len(value) > 253 or labels[-1].isdigit()
+            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                   for part in labels)):
         raise SetupError("Некорректное DNS-имя.")
     try:
         ipaddress.ip_address(value)
     except ValueError:
         return value
     raise SetupError("SNI должен быть DNS-именем сайта.")
+
+
+def server_address(value, allow_domain=False):
+    """Keep a public IPv4 or an explicitly permitted canonical DNS endpoint."""
+    if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SetupError("Укажите публичный IPv4 или DNS-имя сервера.")
+    value = value.strip()
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        if allow_domain:
+            return domain_name(value)
+    return public_ipv4(value)
 
 
 def key_value(value):
@@ -133,7 +154,7 @@ def normalized_uuid(value):
         raise SetupError("Некорректный UUID VLESS.") from None
 
 
-def parse_vless_link(link):
+def parse_vless_link(link, allow_domain=False):
     """Accept a single explicit VLESS+REALITY TCP/Vision hop, never shell code."""
     link = link.strip()
     if any(ord(char) < 32 or ord(char) == 127 for char in link):
@@ -163,7 +184,7 @@ def parse_vless_link(link):
     if fingerprint not in ("chrome", "firefox", "safari"):
         raise SetupError("Поддерживаются fingerprint chrome, firefox или safari.")
     return {
-        "host": public_ipv4(parsed.hostname), "port": port_number(port),
+        "host": server_address(parsed.hostname, allow_domain=allow_domain), "port": port_number(port),
         "uuid": normalized_uuid(parsed.username), "sni": domain_name(fields.get("sni", "")),
         "public_key": key_value(fields.get("pbk", "")), "short_id": short_id.lower(),
         "fingerprint": fingerprint,
@@ -639,9 +660,10 @@ def install(deployment):
         return
     role = deployment.role
     print("\nУстановка " + ("армянского выходного" if role == "arm" else "российского входного") + " узла.")
-    host = ask("Публичный IPv4 этого VPS", public_ipv4)
+    host = ask("IPv4 или домен этого VPS" if role == "ru" else "Публичный IPv4 этого VPS",
+               lambda value: server_address(value, allow_domain=role == "ru"))
     port = ask("Входящий TCP-порт", port_number, 443)
-    sni = ask("SNI/target для REALITY (сайт с TLS 1.3)", domain_name, DEFAULT_SNI)
+    sni = ask("SNI/target для REALITY (сайт с TLS 1.3)", domain_name, DEFAULT_SNIS[role])
     state = {"version": VERSION, "role": role, "host": host, "port": port, "sni": sni, "created_at": now()}
     if role == "arm":
         state["ru_ip"] = ask("Публичный IPv4 российского VPS (разрешённый источник)", public_ipv4)

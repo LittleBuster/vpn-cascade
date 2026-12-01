@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import tarfile
@@ -30,6 +31,7 @@ class FakeSession:
     fail_arm = False
     fail_geoip = False
     warn_geoip = False
+    fail_target_role = None
 
     def __init__(self, config, config_path, workdir):
         self.requests = []
@@ -50,7 +52,11 @@ class FakeSession:
             return ""
         request = json.loads(payload)
         self.requests.append((role, request))
-        if request["action"] == "probe":
+        if request["action"] == "check-target":
+            if self.fail_target_role == role:
+                raise SetupError("simulated selected REALITY target failure")
+            result = {"ok": True, "sni": request["sni"]}
+        elif request["action"] == "probe":
             result = {"exit_ip": "8.8.4.4"}
         elif request["action"] in ("setup-geoip", "update-geoip"):
             if self.fail_geoip:
@@ -78,12 +84,13 @@ class WorkflowTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "vpn.cfg"
         self.cfg = {"version": 1, "servers": {
-            "ru": {"host": "8.8.8.8", "password": "local only secret RU"},
-            "arm": {"host": "1.1.1.1", "password": "local only secret ARM"}}}
+            "ru": {"host": "8.8.8.8", "password": "local only secret RU", "sni": "www.cloudflare.com"},
+            "arm": {"host": "1.1.1.1", "password": "local only secret ARM", "sni": "www.apple.com"}}}
         FakeSession.instances = []
         FakeSession.fail_arm = False
         FakeSession.fail_geoip = False
         FakeSession.warn_geoip = False
+        FakeSession.fail_target_role = None
 
     def test_full_install_passes_observed_egress_and_link_without_passwords(self):
         with mock.patch.object(workflows, "SSHSession", FakeSession), \
@@ -92,11 +99,18 @@ class WorkflowTests(unittest.TestCase):
             workflows.install_all(self.cfg, self.path, resources())
         session = FakeSession.instances[0]
         self.assertEqual([(r, q["action"]) for r, q in session.requests],
-                         [("ru", "probe"), ("arm", "install"), ("ru", "install"), ("ru", "setup-geoip")])
-        self.assertEqual(session.requests[1][1]["ru_egress_ip"], "8.8.4.4")
-        self.assertEqual(session.requests[2][1]["armenia_link"], ARM_LINK)
-        self.assertEqual(session.requests[2][1]["expected_exit_ip"], "1.0.0.1")
-        self.assertEqual(session.requests[2][1]["user_name"], "user1")
+                         [("arm", "check-target"), ("ru", "check-target"), ("ru", "probe"),
+                          ("arm", "install"), ("ru", "install"), ("ru", "setup-geoip")])
+        arm_request = session.requests[3][1]
+        ru_request = session.requests[4][1]
+        self.assertEqual(arm_request["ru_egress_ip"], "8.8.4.4")
+        self.assertEqual(ru_request["armenia_link"], ARM_LINK)
+        self.assertEqual(ru_request["expected_exit_ip"], "1.0.0.1")
+        self.assertEqual(ru_request["user_name"], "user1")
+        self.assertEqual(arm_request["sni"], "www.apple.com")
+        self.assertEqual(ru_request["sni"], "www.cloudflare.com")
+        self.assertEqual(session.requests[0][1]["sni"], arm_request["sni"])
+        self.assertEqual(session.requests[1][1]["sni"], ru_request["sni"])
         for _, content in session.uploads:
             self.assertIn("bootstrap.sh", content)
             self.assertNotIn(b"input(", content["bootstrap.sh"])
@@ -117,9 +131,23 @@ class WorkflowTests(unittest.TestCase):
             workflows.install_all(self.cfg, self.path, resources())
         session = FakeSession.instances[0]
         self.assertEqual([(r, q["action"]) for r, q in session.requests],
-                         [("ru", "probe"), ("arm", "install")])
+                         [("arm", "check-target"), ("ru", "check-target"),
+                          ("ru", "probe"), ("arm", "install")])
         self.assertEqual(sum("rm -rf" in c for _, c in session.commands), 2)
         self.assertFalse((self.path.parent / "vpn-clients").exists())
+
+    def test_selected_target_failure_stops_before_either_node_is_installed(self):
+        for role in ("arm", "ru"):
+            FakeSession.fail_target_role = role
+            with self.subTest(role=role), mock.patch.object(workflows, "SSHSession", FakeSession), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(SetupError, "selected REALITY target failure"):
+                workflows.install_all(self.cfg, self.path, resources())
+            session = FakeSession.instances[-1]
+            self.assertTrue(session.requests)
+            self.assertTrue(all(request["action"] == "check-target" for _, request in session.requests))
+            self.assertEqual(sum("rm -rf" in command for _, command in session.commands), 2)
+            self.assertFalse((self.path.parent / "vpn-clients").exists())
 
     def test_user_creation_only_contacts_ru_and_keeps_saved_config_untouched(self):
         config.save_config(self.path, self.cfg)
@@ -196,6 +224,67 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(b"def install(", prefix)
         with self.assertRaises(SetupError):
             transport.bootstrap_prefix(b"wrong format")
+
+    def test_missing_masks_fail_before_ssh_or_dns_or_any_server_change(self):
+        for role in ("arm", "ru"):
+            changed = json.loads(json.dumps(self.cfg))
+            del changed["servers"][role]["sni"]
+            with self.subTest(role=role), mock.patch.object(workflows, "SSHSession") as session, \
+                 mock.patch.object(workflows.socket, "getaddrinfo") as dns, self.assertRaises(SetupError):
+                workflows.install_all(changed, self.path, resources())
+            session.assert_not_called()
+            dns.assert_not_called()
+
+    def test_ip_install_does_not_depend_on_dns_resolution(self):
+        with mock.patch.object(workflows.socket, "getaddrinfo", side_effect=AssertionError("IP needs no DNS")), \
+             mock.patch.object(workflows, "SSHSession", FakeSession), \
+             mock.patch.object(workflows.socket, "create_connection", return_value=mock.MagicMock()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            workflows.install_all(self.cfg, self.path, resources())
+
+    def test_ru_domain_is_checked_before_ssh_and_kept_in_install_request(self):
+        self.cfg["servers"]["ru"]["host"] = "VPN.Example.COM."
+        original = json.loads(json.dumps(self.cfg))
+        answer = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 22))]
+        events = []
+
+        def resolve(*args, **kwargs):
+            events.append("DNS")
+            return answer
+
+        def session(*args):
+            events.append("SSH")
+            return FakeSession(*args)
+
+        with mock.patch.object(workflows.socket, "getaddrinfo", side_effect=resolve) as dns, \
+             mock.patch.object(workflows, "SSHSession", side_effect=session), \
+             mock.patch.object(workflows.socket, "create_connection", return_value=mock.MagicMock()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            workflows.install_all(self.cfg, self.path, resources())
+        self.assertEqual(events[:2], ["DNS", "SSH"])
+        self.assertEqual(self.cfg, original)
+        request = next(request for role, request in FakeSession.instances[-1].requests
+                       if role == "ru" and request["action"] == "install")
+        self.assertEqual(request["host"], "vpn.example.com")
+        self.assertEqual(request["sni"], "www.cloudflare.com")
+        self.assertEqual(dns.call_args.args[0], "vpn.example.com")
+        family = dns.call_args.kwargs.get("family", dns.call_args.args[2] if len(dns.call_args.args) > 2 else None)
+        self.assertEqual(family, socket.AF_INET)
+
+    def test_bad_ru_domain_resolution_cannot_reach_bootstrap(self):
+        self.cfg["servers"]["ru"]["host"] = "vpn.example.com"
+        cases = [[], [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.0.0.1", 22))],
+                 [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("1.1.1.1", 22))]]
+        for answer in cases:
+            with self.subTest(answer=answer), \
+                 mock.patch.object(workflows.socket, "getaddrinfo", return_value=answer), \
+                 mock.patch.object(workflows, "SSHSession") as session, self.assertRaises(SetupError):
+                workflows.install_all(self.cfg, self.path, resources())
+            session.assert_not_called()
+        with mock.patch.object(workflows.socket, "getaddrinfo", side_effect=socket.gaierror("DNS unavailable")), \
+             mock.patch.object(workflows, "SSHSession") as session, self.assertRaises(SetupError):
+            workflows.install_all(self.cfg, self.path, resources())
+        session.assert_not_called()
 
 
 class ModularEntrypointTests(unittest.TestCase):

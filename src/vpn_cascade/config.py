@@ -15,14 +15,50 @@ from .errors import SetupError
 from .ui import UI
 
 
+DEFAULT_SNIS = {"arm": "www.microsoft.com", "ru": "ya.ru"}
+
+
 def public_ipv4(value):
+    if not isinstance(value, str):
+        raise SetupError("Нужен публичный IPv4 сервера.")
     try:
-        address = ipaddress.ip_address(value)
+        address = ipaddress.ip_address(value.strip())
     except ValueError:
         raise SetupError("Нужен публичный IPv4 сервера.") from None
     if address.version != 4 or not address.is_global or address.is_multicast or address.is_reserved:
         raise SetupError("Нужен публичный IPv4 сервера.")
     return str(address)
+
+
+def domain_name(value):
+    """Normalize a DNS name while rejecting URLs and shell/SSH argument syntax."""
+    if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SetupError("Укажите доменное имя без https://, порта и пути.")
+    value = value.strip().lower()
+    if value.endswith("."):
+        value = value[:-1]
+    try:
+        value = value.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise SetupError("Некорректное доменное имя.") from None
+    if (len(value) > 253 or "." not in value or re.fullmatch(r"[0-9.]+", value)
+            or value.rsplit(".", 1)[-1].isdigit()
+            or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+                   for part in value.split("."))):
+        raise SetupError("Укажите доменное имя без https://, порта и пути.")
+    return value
+
+
+def server_address(value, allow_domain=False):
+    """Accept only IPv4 for ARM, and IPv4 or a DNS endpoint for RU."""
+    if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SetupError("Нужен публичный IPv4" + (" или домен сервера." if allow_domain else " сервера."))
+    try:
+        ipaddress.ip_address(value.strip())
+    except ValueError:
+        if allow_domain:
+            return domain_name(value)
+    return public_ipv4(value)
 
 
 
@@ -39,16 +75,19 @@ def validate_config(data):
     servers = data.get("servers")
     if not isinstance(servers, dict):
         raise SetupError("В vpn.cfg отсутствует раздел servers.")
+    addresses = {}
     for role in ("arm", "ru"):
         server = servers.get(role)
         if not isinstance(server, dict):
             raise SetupError("В vpn.cfg отсутствует сервер " + role)
-        public_ipv4(server.get("host", ""))
+        addresses[role] = server_address(server.get("host", ""), allow_domain=role == "ru")
+        if "sni" in server:
+            domain_name(server["sni"])
         password = server.get("password")
         if not isinstance(password, str) or not password or any(c in password for c in "\r\n\0"):
             raise SetupError("Пароль root должен быть непустым, без переводов строки и NUL.")
-    if servers["arm"]["host"] == servers["ru"]["host"]:
-        raise SetupError("Для российского и зарубежного узлов нужны разные IPv4.")
+    if addresses["arm"] == addresses["ru"]:
+        raise SetupError("Для российского и зарубежного узлов нужны разные адреса.")
     return data
 
 
@@ -104,19 +143,21 @@ def save_config(path, data):
 def prompt_config(config_path):
     UI.section("Подключение к серверам")
     UI.detail("Логин root · SSH 22 · Enter оставляет сохранённое значение")
+    UI.detail("REALITY-домен маскировки — сайт с TLS 1.3, без https://, порта и пути.")
     previous = load_config(config_path)
     servers = {}
     for role, title in (("arm", "зарубежного"), ("ru", "российского")):
         saved = previous["servers"][role] if previous else {}
         while True:
-            suffix = " [" + saved["host"] + "]" if saved else ""
-            host = UI.prompt("IPv4 " + title + " сервера" + suffix).strip() or saved.get("host", "")
+            label = ("IPv4 зарубежного сервера" if role == "arm" else
+                     "Адрес российского сервера (IPv4 или домен)")
+            host = UI.prompt(label, default=saved.get("host")).strip()
             try:
-                host = public_ipv4(host)
+                host = server_address(host, allow_domain=role == "ru")
                 break
             except SetupError as error:
                 UI.error(str(error))
-        use_saved = saved and host == saved["host"]
+        use_saved = saved and host == server_address(saved["host"], allow_domain=role == "ru")
         prompt = "Пароль root " + title + " сервера" + (" [Enter — сохранённый]" if use_saved else "") + ": "
         while True:
             password = getpass.getpass(prompt)
@@ -125,7 +166,15 @@ def prompt_config(config_path):
             if password and not any(c in password for c in "\r\n\0"):
                 break
             UI.error("Введите непустой пароль без переводов строки.")
-        servers[role] = {"host": host, "password": password}
+        while True:
+            default_sni = saved.get("sni", DEFAULT_SNIS[role])
+            sni = UI.prompt("REALITY-домен маскировки " + title + " сервера", default=default_sni)
+            try:
+                sni = domain_name(sni)
+                break
+            except SetupError as error:
+                UI.error(str(error))
+        servers[role] = {"host": host, "password": password, "sni": sni}
     config = {"version": 1, "servers": servers}
     save_config(config_path, config)
     UI.success("Параметры сохранены в " + str(config_path) + " (права 600).")

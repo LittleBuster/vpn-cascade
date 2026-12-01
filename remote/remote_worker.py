@@ -215,29 +215,21 @@ def profiles(runtime, state, name=None):
             for user in records if name is None or user["name"].casefold() == name.casefold()]
 
 
-def select_new_target(runtime, request):
-    if "sni" in request:
-        target = runtime.domain_name(request["sni"])
-        runtime.check_target(target)
-        return target
-    failures = []
-    candidates = tuple(dict.fromkeys((runtime.DEFAULT_SNI, "www.apple.com", "www.cloudflare.com")))
-    for target in candidates:
-        try:
-            runtime.check_target(target)
-            return target
-        except runtime.SetupError as error:
-            failures.append(str(error))
-            print("REALITY target {} недоступен; проверяю следующий.".format(target), flush=True)
-    raise runtime.SetupError("Ни один REALITY target не прошёл проверку TLS 1.3.\n"
-                             + "\n".join(failures))
+def select_new_target(runtime, request, role=None):
+    """Check the requested target once; a TLS failure never changes the choice."""
+    role = role or request.get("role", "ru")
+    if role not in runtime.DEFAULT_SNIS:
+        raise runtime.SetupError("Неизвестная роль сервера для REALITY.")
+    target = runtime.domain_name(request.get("sni", runtime.DEFAULT_SNIS[role]))
+    runtime.check_target(target)
+    return target
 
 
 def new_state(runtime, role, request, deployment):
-    host = runtime.public_ipv4(request["host"])
+    host = runtime.server_address(request["host"], allow_domain=role == "ru")
     port = runtime.port_number(request.get("port", 443))
     runtime.check_port(port)
-    sni = select_new_target(runtime, request)
+    sni = select_new_target(runtime, request, role)
     state = {"version": runtime.VERSION, "role": role, "host": host,
              "port": port, "sni": sni, "created_at": runtime.now()}
     if role == "arm":
@@ -259,7 +251,7 @@ def new_state(runtime, role, request, deployment):
 
 def reconcile_state(runtime, role, previous, request):
     state = copy.deepcopy(previous)
-    state["host"] = runtime.public_ipv4(request.get("host", state["host"]))
+    state["host"] = runtime.server_address(request.get("host", state["host"]), allow_domain=role == "ru")
     if "port" in request:
         new_port = runtime.port_number(request["port"])
         if new_port != state["port"]:
@@ -310,11 +302,20 @@ def execute(request, runtime=None, deployment=None):
         raise WorkerError("Запрос должен быть JSON-объектом.")
     role = request.get("role")
     action = request.get("action")
-    if role not in ("arm", "ru") or action not in ("install", "add-user", "status", "probe", "diagnose", "diagnostic-context", "setup-geoip", "update-geoip"):
+    if role not in ("arm", "ru") or action not in ("install", "add-user", "status", "probe", "check-target", "diagnose", "diagnostic-context", "setup-geoip", "update-geoip", "uninstall"):
         raise WorkerError("Неизвестная роль или действие.")
+    if action == "uninstall":
+        # Removal must also work when state/config or the saved installer is
+        # broken. Never load the deployment or run recovery before deleting it.
+        from uninstall import uninstall
+        return {"action": action, **uninstall(role)}
     if action in ("setup-geoip", "update-geoip") and role != "ru":
         raise WorkerError("Автообновление GeoIP настраивается только на российском узле.")
     runtime = runtime or load_runtime(request["installer"], role)
+    if action == "check-target":
+        target = runtime.domain_name(request.get("sni", ""))
+        runtime.check_target(target)
+        return {"ok": True, "role": role, "action": action, "sni": target}
     if action == "probe":
         return {"ok": True, "role": role, "action": action,
                 "exit_ip": direct_exit_ip(runtime)}
@@ -400,7 +401,7 @@ def execute(request, runtime=None, deployment=None):
             user = result["profiles"][0]
             local = runtime.endpoint(state)
             local["host"] = "127.0.0.1"
-            local["uuid"] = runtime.parse_vless_link(user["link"])["uuid"]
+            local["uuid"] = runtime.parse_vless_link(user["link"], allow_domain=True)["uuid"]
             result["entry_probe"] = probe_channel(
                 runtime, deployment, local, state["image"], expected_exit_ip,
                 "Проверяю готовую цепочку: российский вход → зарубежный выход…")

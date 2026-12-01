@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from .config import atomic_private, check_owned_regular, public_ipv4, validate_config
+from .config import atomic_private, check_owned_regular, server_address, validate_config
 from .errors import SetupError
 from .ui import UI
 
@@ -17,9 +17,9 @@ RESULT_MARKER = "VPN_SUPER_RESULT="
 
 
 def ssh_options(host, known_hosts):
-    public_ipv4(host)
+    host = server_address(host, allow_domain=True)
     return [
-        "ssh", "-F", "/dev/null", "-T", "-p", "22",
+        "ssh", "-4", "-F", "/dev/null", "-T", "-p", "22",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "UserKnownHostsFile=\"" + str(known_hosts).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"') + "\"",
         "-o", "GlobalKnownHostsFile=/dev/null",

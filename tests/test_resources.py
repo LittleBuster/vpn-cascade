@@ -13,10 +13,10 @@ class ResourceAssemblyTests(unittest.TestCase):
         payload = resources.read_resources()
         self.assertEqual(set(payload), {
             "install_arm.sh", "install_ru.sh", "remote_worker.py", "traffic_tests.py",
-            "geoip_manager.py", "geoip_update.py"})
+            "geoip_manager.py", "geoip_update.py", "uninstall.py"})
         self.assertTrue(all(isinstance(value, bytes) and value for value in payload.values()))
         for name, directory in (("remote_worker.py", "remote"), ("geoip_manager.py", "remote"),
-                                ("geoip_update.py", "server")):
+                                ("geoip_update.py", "server"), ("uninstall.py", "remote")):
             self.assertEqual(payload[name], (resources.PROJECT_ROOT / directory / name).read_bytes())
 
     def test_generated_installers_embed_the_readable_runtime_for_the_correct_role(self):

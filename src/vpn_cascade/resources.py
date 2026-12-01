@@ -41,4 +41,5 @@ def read_resources():
         "traffic_tests.py": (PROJECT_ROOT / "remote/traffic_tests.py").read_bytes(),
         "geoip_manager.py": (PROJECT_ROOT / "remote/geoip_manager.py").read_bytes(),
         "geoip_update.py": (PROJECT_ROOT / "server/geoip_update.py").read_bytes(),
+        "uninstall.py": (PROJECT_ROOT / "remote/uninstall.py").read_bytes(),
     }
