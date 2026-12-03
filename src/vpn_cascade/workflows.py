@@ -5,7 +5,7 @@ from pathlib import Path
 import socket
 import tempfile
 
-from .config import domain_name, public_ipv4, save_config, server_address, user_name, validate_config
+from .config import domain_name, port_number, public_ipv4, save_config, server_address, user_name, validate_config
 from .errors import SetupError
 from .profiles import save_profiles
 from .ssh import SSHSession
@@ -38,6 +38,8 @@ def validate_install_config(config, target="all"):
         if "sni" not in server:
             raise SetupError("Перед установкой укажите REALITY-домен маскировки выбранного сервера: " + role + ".")
         server["sni"] = domain_name(server["sni"])
+        if "port" in server:
+            server["port"] = port_number(server["port"])
     if target == "arm":
         prepared["ru_egress_ip"] = public_ipv4(prepared.get("ru_egress_ip", ""))
         if prepared["ru_egress_ip"] == prepared["servers"]["arm"]["host"]:
@@ -62,6 +64,25 @@ def validate_install_config(config, target="all"):
         if prepared["servers"]["arm"]["host"] in addresses:
             raise SetupError("Российский и зарубежный серверы должны быть разными VPS: их IPv4 совпадают.")
     return prepared
+
+
+def _port_arguments(config, role):
+    """Omitting an unsaved port preserves existing remote installations."""
+    server = config["servers"][role]
+    return {"port": server["port"]} if "port" in server else {}
+
+
+def _cache_installed_port(config, config_path, role, result):
+    """Remember the applied listen port only after the worker confirms it."""
+    endpoint = result.get("endpoint") if isinstance(result, dict) else None
+    if not isinstance(endpoint, dict) or "port" not in endpoint:
+        raise SetupError("Сервер не подтвердил установленный TCP-порт VPN: " + role + ".")
+    actual = port_number(endpoint["port"])
+    requested = config["servers"][role].get("port")
+    if requested is not None and actual != requested:
+        raise SetupError("Сервер подтвердил TCP-порт VPN {}, но запрошен {}: {}.".format(actual, requested, role))
+    config["servers"][role]["port"] = actual
+    save_config(config_path, config)
 
 
 def install_all(config, config_path, resources, target="all"):
@@ -97,14 +118,16 @@ def install_all(config, config_path, resources, target="all"):
                 arm = invoke_worker(session, directories["arm"], "arm", "install",
                                     host=config["servers"]["arm"]["host"], ru_egress_ip=ru_ip,
                                     sni=config["servers"]["arm"]["sni"],
-                                    manage_firewall=True)
+                                    manage_firewall=True, **_port_arguments(config, "arm"))
+                _cache_installed_port(config, config_path, "arm", arm)
             with operation_step(8, 11, "Российский сервер и проверка полной цепочки"):
                 arguments = {"host": config["servers"]["ru"]["host"], "armenia_link": arm["link"],
                              "user_name": "user1", "manage_firewall": True,
-                             "sni": config["servers"]["ru"]["sni"]}
+                             "sni": config["servers"]["ru"]["sni"], **_port_arguments(config, "ru")}
                 if arm.get("exit_ip"):
                     arguments["expected_exit_ip"] = public_ipv4(arm["exit_ip"])
                 ru = invoke_worker(session, directories["ru"], "ru", "install", **arguments)
+                _cache_installed_port(config, config_path, "ru", ru)
             with operation_step(9, 11, "Сохранение клиентских профилей"):
                 save_profiles(config_path, ru)
             UI.success("Оба узла настроены; проверка выхода через зарубежный сервер пройдена.")
@@ -148,9 +171,11 @@ def _install_arm(config, config_path, resources):
                 result = invoke_worker(session, directories["arm"], "arm", "install",
                                        host=config["servers"]["arm"]["host"],
                                        ru_egress_ip=config["ru_egress_ip"],
-                                       sni=config["servers"]["arm"]["sni"], manage_firewall=True)
+                                       sni=config["servers"]["arm"]["sni"], manage_firewall=True,
+                                       **_port_arguments(config, "arm"))
+                _cache_installed_port(config, config_path, "arm", result)
             UI.success("Зарубежный сервер настроен.")
-            UI.detail("При изменении его адреса, ключей или маски REALITY выберите установку российского сервера, чтобы обновить связь между узлами.")
+            UI.detail("При изменении его адреса, порта, ключей или маски REALITY выберите установку российского сервера, чтобы обновить связь между узлами.")
             return result
         finally:
             cleanup_remote(session, directories)
@@ -193,7 +218,8 @@ def _install_ru(config, config_path, resources):
                 ru = invoke_worker(session, directories["ru"], "ru", "install",
                                    host=config["servers"]["ru"]["host"], armenia_link=arm["link"],
                                    expected_exit_ip=arm_exit_ip, user_name="user1", manage_firewall=True,
-                                   sni=config["servers"]["ru"]["sni"])
+                                   sni=config["servers"]["ru"]["sni"], **_port_arguments(config, "ru"))
+                _cache_installed_port(config, config_path, "ru", ru)
             with operation_step(7, 9, "Сохранение клиентских профилей"):
                 save_profiles(config_path, ru)
             UI.success("Российский узел настроен; проверка выхода через зарубежный сервер пройдена.")

@@ -70,11 +70,15 @@ class FakeSession:
         elif role == "arm":
             if self.fail_arm:
                 raise SetupError("simulated ARM failure")
-            result = {"link": ARM_LINK, "exit_ip": "1.0.0.1"}
+            port = request.get("port", 443)
+            result = {"link": ARM_LINK.replace(":443", ":" + str(port)), "exit_ip": "1.0.0.1",
+                      "endpoint": {"host": "1.1.1.1", "port": port}}
         else:
-            result = {"endpoint": {"host": "8.8.8.8", "port": 443},
+            port = request.get("port", 443)
+            result = {"endpoint": {"host": "8.8.8.8", "port": port},
                       "profiles": [{"name": request.get("user_name", "user1"),
-                                    "link": USER_LINK, "config": {"outbounds": [{"protocol": "vless"}]}}]}
+                                    "link": USER_LINK.replace(":443", ":" + str(port)),
+                                    "config": {"outbounds": [{"protocol": "vless"}]}}]}
         return ssh.RESULT_MARKER + base64.b64encode(json.dumps(result).encode()).decode() + "\n"
 
 

@@ -71,11 +71,11 @@ class ScopedConfigTests(unittest.TestCase):
                 config.validate_config(data)
 
     def test_foreign_only_can_create_config_without_russian_credentials(self):
-        result, typed, hidden = self.prompt("arm", ["1.1.1.1", "", "8.8.4.4"], ["foreign password"])
+        result, typed, hidden = self.prompt("arm", ["1.1.1.1", "", "", "8.8.4.4"], ["foreign password"])
         self.assertEqual(set(result["servers"]), {"arm"})
         self.assertEqual(result["servers"]["arm"]["sni"], "www.microsoft.com")
         self.assertEqual(result["ru_egress_ip"], "8.8.4.4")
-        self.assertEqual(typed.call_count, 3)
+        self.assertEqual(typed.call_count, 4)
         self.assertEqual(hidden.call_count, 1)
         self.assertEqual(config.load_config(self.path), result)
 
@@ -84,7 +84,7 @@ class ScopedConfigTests(unittest.TestCase):
         original["ru_egress_ip"] = "8.8.4.4"
         original["servers"]["arm"]["custom"] = {"key": "retained"}
         config.save_config(self.path, original)
-        result, typed, hidden = self.prompt("arm", ["", "new-mask.example.com", ""], [""])
+        result, typed, hidden = self.prompt("arm", ["", "", "new-mask.example.com", ""], [""])
         self.assertEqual(result["servers"]["ru"], original["servers"]["ru"])
         self.assertEqual(result["servers"]["arm"]["password"], original["servers"]["arm"]["password"])
         self.assertEqual(result["servers"]["arm"]["custom"], {"key": "retained"})
@@ -96,7 +96,7 @@ class ScopedConfigTests(unittest.TestCase):
 
     def test_foreign_source_defaults_to_saved_ru_ipv4_when_no_observed_egress(self):
         config.save_config(self.path, fixture())
-        result, typed, _ = self.prompt("arm", ["", "", ""], [""])
+        result, typed, _ = self.prompt("arm", ["", "", "", ""], [""])
         self.assertEqual(result["ru_egress_ip"], "8.8.8.8")
         self.assertIn("[8.8.8.8]", typed.call_args_list[-1].args[0])
 
@@ -105,33 +105,33 @@ class ScopedConfigTests(unittest.TestCase):
         value["servers"]["ru"]["host"] = "vpn.example.com"
         config.save_config(self.path, value)
         with mock.patch("socket.getaddrinfo", side_effect=AssertionError("unselected DNS lookup")):
-            result, typed, _ = self.prompt("arm", ["", "", "8.8.4.4"], [""])
+            result, typed, _ = self.prompt("arm", ["", "", "", "8.8.4.4"], [""])
         self.assertEqual(result["ru_egress_ip"], "8.8.4.4")
         self.assertNotIn("[vpn.example.com]", typed.call_args_list[-1].args[0])
 
     def test_foreign_source_reprompts_on_private_ip(self):
-        result, typed, _ = self.prompt("arm", ["1.1.1.1", "", "192.168.1.1", "8.8.4.4"], ["foreign password"])
+        result, typed, _ = self.prompt("arm", ["1.1.1.1", "", "", "192.168.1.1", "8.8.4.4"], ["foreign password"])
         self.assertEqual(result["ru_egress_ip"], "8.8.4.4")
-        self.assertEqual(typed.call_count, 4)
+        self.assertEqual(typed.call_count, 5)
 
     def test_russian_only_preserves_foreign_without_prompting_its_password(self):
         original = fixture()
         config.save_config(self.path, original)
-        result, typed, hidden = self.prompt("ru", ["vpn.example.com", ""], ["new Russian password"])
+        result, typed, hidden = self.prompt("ru", ["vpn.example.com", "", ""], ["new Russian password"])
         self.assertEqual(result["servers"]["arm"], original["servers"]["arm"])
         self.assertEqual(result["servers"]["ru"]["host"], "vpn.example.com")
         self.assertEqual(result["servers"]["ru"]["password"], "new Russian password")
-        self.assertEqual(typed.call_count, 2)
+        self.assertEqual(typed.call_count, 3)
         self.assertEqual(hidden.call_count, 1)
         self.assertNotIn("зарубежного", hidden.call_args.args[0])
 
     def test_russian_only_prompts_missing_foreign_credentials_but_not_its_mask(self):
-        result, typed, hidden = self.prompt("ru", ["vpn.example.com", "", "1.1.1.1"],
+        result, typed, hidden = self.prompt("ru", ["vpn.example.com", "", "", "1.1.1.1"],
                                            ["Russian password", "foreign password"])
         self.assertEqual(set(result["servers"]), {"ru", "arm"})
         self.assertEqual(result["servers"]["ru"]["sni"], "ya.ru")
         self.assertNotIn("sni", result["servers"]["arm"])
-        self.assertEqual(typed.call_count, 3)
+        self.assertEqual(typed.call_count, 4)
         self.assertEqual(hidden.call_count, 2)
 
     def test_russian_only_adds_ru_to_foreign_only_config_and_preserves_egress(self):
@@ -139,19 +139,19 @@ class ScopedConfigTests(unittest.TestCase):
         del original["servers"]["ru"]
         original["ru_egress_ip"] = "8.8.4.4"
         config.save_config(self.path, original)
-        result, typed, hidden = self.prompt("ru", ["vpn.example.com", ""], ["Russian password"])
+        result, typed, hidden = self.prompt("ru", ["vpn.example.com", "", ""], ["Russian password"])
         self.assertEqual(result["servers"]["arm"], original["servers"]["arm"])
         self.assertEqual(result["ru_egress_ip"], "8.8.4.4")
-        self.assertEqual((typed.call_count, hidden.call_count), (2, 1))
+        self.assertEqual((typed.call_count, hidden.call_count), (3, 1))
 
     def test_all_keeps_legacy_prompt_order_and_preserves_metadata(self):
         original = fixture()
         original["ru_egress_ip"] = "8.8.4.4"
         config.save_config(self.path, original)
-        result, typed, hidden = self.prompt("all", ["", "", "", ""], ["", ""])
+        result, typed, hidden = self.prompt("all", ["", "", "", "", "", ""], ["", ""])
         self.assertEqual(result, original)
         self.assertIn("IPv4 зарубежного", typed.call_args_list[0].args[0])
-        self.assertIn("Адрес российского", typed.call_args_list[2].args[0])
+        self.assertIn("Адрес российского", typed.call_args_list[3].args[0])
         self.assertEqual(hidden.call_count, 2)
 
     def test_invalid_target_cannot_prompt_or_write_config(self):

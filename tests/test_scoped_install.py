@@ -89,7 +89,7 @@ class ScopedInstallTests(unittest.TestCase):
     def test_russian_only_reads_foreign_profile_and_changes_only_russian_installation(self):
         del self.cfg["servers"]["arm"]["sni"]
         config.save_config(self.path, self.cfg)
-        previous = self.path.read_bytes()
+        previous = copy.deepcopy(self.cfg)
         _, session, output = self.run_install("ru")
         self.assertEqual([(role, request["action"]) for role, request in session.requests],
                          [("arm", "diagnostic-context"), ("arm", "probe"),
@@ -104,7 +104,8 @@ class ScopedInstallTests(unittest.TestCase):
         self.assertEqual(request["expected_exit_ip"], "1.0.0.1")
         self.assertEqual(request["sni"], "ya.ru")
         self.assertTrue((self.path.parent / "vpn-clients/user1.txt").exists())
-        self.assertEqual(self.path.read_bytes(), previous)
+        previous["servers"]["ru"]["port"] = 443
+        self.assertEqual(config.load_config(self.path), previous)
         self.assertIn("Российский узел настроен", output)
         self.assertEqual(sum("rm -rf" in command for _, command in session.commands), 2)
 
@@ -138,7 +139,10 @@ class ScopedInstallTests(unittest.TestCase):
         self.run_install("all")
         saved = config.load_config(self.path)
         self.assertEqual(saved["ru_egress_ip"], "8.8.4.4")
-        self.assertEqual(saved["servers"], before["servers"])
+        expected_servers = copy.deepcopy(before["servers"])
+        for server in expected_servers.values():
+            server["port"] = 443
+        self.assertEqual(saved["servers"], expected_servers)
         self.assertEqual(self.cfg, before)
 
     def test_missing_selected_mask_or_explicit_source_fails_before_ssh(self):

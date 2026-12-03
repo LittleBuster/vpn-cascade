@@ -81,13 +81,23 @@ def public_ipv4(value):
 
 
 def port_number(value):
-    try:
-        port = int(str(value))
-    except ValueError:
-        raise SetupError("Порт должен быть числом от 1 до 65535.") from None
-    if not 1 <= port <= 65535:
-        raise SetupError("Порт должен быть числом от 1 до 65535.")
-    return port
+    """Accept only an explicit decimal TCP port, never coercible JSON values."""
+    message = "TCP-порт VPN должен быть целым числом от 1 до 65535."
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise SetupError(message)
+    if isinstance(value, str):
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise SetupError(message)
+        value = value.strip()
+        if not re.fullmatch(r"[0-9]+", value):
+            raise SetupError(message)
+        value = value.lstrip("0") or "0"
+        if len(value) > 5:
+            raise SetupError(message)
+        value = int(value)
+    if not 1 <= value <= 65535:
+        raise SetupError(message)
+    return value
 
 
 def domain_name(value):

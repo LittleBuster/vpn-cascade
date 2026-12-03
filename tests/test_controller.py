@@ -221,7 +221,7 @@ class DomainAndPromptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "vpn.cfg"
             events = []
-            answers = iter(["1.1.1.1", "WWW.Apple.COM.", "VPN.Example.COM.", "www.cloudflare.com"])
+            answers = iter(["1.1.1.1", "", "WWW.Apple.COM.", "VPN.Example.COM.", "", "www.cloudflare.com"])
             passwords = iter(["foreign root secret", "Russian root secret"])
 
             def typed(prompt):
@@ -237,7 +237,7 @@ class DomainAndPromptTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 saved = config.prompt_config(path)
             self.assertEqual([kind for kind, _ in events],
-                             ["text", "password", "text", "text", "password", "text"])
+                             ["text", "password", "text", "text", "text", "password", "text", "text"])
             self.assertEqual(saved["servers"]["arm"]["sni"], "www.apple.com")
             self.assertEqual(saved["servers"]["ru"]["sni"], "www.cloudflare.com")
             self.assertEqual(saved["servers"]["ru"]["host"], "vpn.example.com")
@@ -249,15 +249,15 @@ class DomainAndPromptTests(unittest.TestCase):
     def test_enter_accepts_separate_editable_defaults(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "vpn.cfg"
-            with mock.patch("builtins.input", side_effect=["1.1.1.1", "", "8.8.8.8", ""]) as typed, \
+            with mock.patch("builtins.input", side_effect=["1.1.1.1", "", "", "8.8.8.8", "", ""]) as typed, \
                  mock.patch.object(config.getpass, "getpass", side_effect=["arm secret", "ru secret"]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = config.prompt_config(path)
             self.assertEqual(result["servers"]["arm"]["sni"], "www.microsoft.com")
             self.assertEqual(result["servers"]["ru"]["sni"], "ya.ru")
             prompts = [call.args[0] for call in typed.call_args_list]
-            self.assertIn("www.microsoft.com", prompts[1])
-            self.assertIn("ya.ru", prompts[3])
+            self.assertIn("www.microsoft.com", prompts[2])
+            self.assertIn("ya.ru", prompts[5])
 
     def test_saved_sni_and_password_are_reused_for_equivalent_domain_spelling(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -266,7 +266,7 @@ class DomainAndPromptTests(unittest.TestCase):
             previous["servers"]["arm"]["sni"] = "arm-mask.example.com"
             previous["servers"]["ru"].update(host="VPN.Example.COM", sni="ru-mask.example.net")
             config.save_config(path, previous)
-            with mock.patch("builtins.input", side_effect=["", "", "vpn.example.com.", ""]), \
+            with mock.patch("builtins.input", side_effect=["", "", "", "vpn.example.com.", "", ""]), \
                  mock.patch.object(config.getpass, "getpass", side_effect=["", ""]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = config.prompt_config(path)
@@ -278,12 +278,12 @@ class DomainAndPromptTests(unittest.TestCase):
     def test_invalid_mask_prompts_again_instead_of_silent_fallback(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "vpn.cfg"
-            with mock.patch("builtins.input", side_effect=["1.1.1.1", "https://bad.example.com", "arm.example.com",
-                                                          "8.8.8.8", "ru.example.net"]) as typed, \
+            with mock.patch("builtins.input", side_effect=["1.1.1.1", "", "https://bad.example.com", "arm.example.com",
+                                                          "8.8.8.8", "", "ru.example.net"]) as typed, \
                  mock.patch.object(config.getpass, "getpass", side_effect=["arm secret", "ru secret"]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 result = config.prompt_config(path)
-            self.assertEqual(typed.call_count, 5)
+            self.assertEqual(typed.call_count, 7)
             self.assertEqual(result["servers"]["arm"]["sni"], "arm.example.com")
             self.assertEqual(result["servers"]["ru"]["sni"], "ru.example.net")
 

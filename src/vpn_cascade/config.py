@@ -20,6 +20,27 @@ from .ui import UI
 DEFAULT_SNIS = {"arm": "www.microsoft.com", "ru": "ya.ru"}
 
 
+def port_number(value):
+    """Accept an explicit TCP port without coercing booleans or floats."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise SetupError("TCP-порт VPN должен быть целым числом от 1 до 65535.")
+    if isinstance(value, str):
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise SetupError("TCP-порт VPN должен быть целым числом от 1 до 65535.")
+        value = value.strip()
+        if not re.fullmatch(r"[0-9]+", value):
+            raise SetupError("TCP-порт VPN должен быть целым числом от 1 до 65535.")
+        # A port has at most five significant decimal digits; bound conversion
+        # before int() also works on Python versions with an integer digit cap.
+        value = value.lstrip("0") or "0"
+        if len(value) > 5:
+            raise SetupError("TCP-порт VPN должен быть целым числом от 1 до 65535.")
+        value = int(value)
+    if not 1 <= value <= 65535:
+        raise SetupError("TCP-порт VPN должен быть целым числом от 1 до 65535.")
+    return value
+
+
 def public_ipv4(value):
     if not isinstance(value, str):
         raise SetupError("Нужен публичный IPv4 сервера.")
@@ -95,6 +116,8 @@ def validate_config(data, roles=None):
         addresses[role] = server_address(server.get("host", ""), allow_domain=role == "ru")
         if "sni" in server:
             domain_name(server["sni"])
+        if "port" in server:
+            port_number(server["port"])
         password = server.get("password")
         if not isinstance(password, str) or not password or any(c in password for c in "\r\n\0"):
             raise SetupError("Пароль root должен быть непустым, без переводов строки и NUL.")
@@ -178,6 +201,20 @@ def _prompt_server(role, saved, ask_sni=True):
     result = copy.deepcopy(saved)
     result.update(host=host, password=password)
     if ask_sni:
+        default_port = port_number(saved["port"]) if "port" in saved else None
+        label = "TCP-порт VPN " + title + " сервера"
+        if default_port is None:
+            label += " (Enter — текущий порт, для новой установки 443)"
+        while True:
+            value = UI.prompt(label, default=default_port)
+            if value == "" and default_port is None:
+                result.pop("port", None)
+                break
+            try:
+                result["port"] = port_number(value)
+                break
+            except SetupError as error:
+                UI.error(str(error))
         while True:
             default_sni = saved.get("sni", DEFAULT_SNIS[role])
             sni = UI.prompt("REALITY-домен маскировки " + title + " сервера", default=default_sni)
